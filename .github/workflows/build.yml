@@ -23,8 +23,21 @@ jobs:
           arch: x64
 
       - name: Install vcpkg
+        shell: pwsh
         run: |
-          git clone https://github.com/microsoft/vcpkg.git C:\vcpkg
+          # Read the baseline SHA from vcpkg.json so this stays in sync automatically
+          $vcpkgJson = Get-Content vcpkg.json | ConvertFrom-Json
+          $baseline = $vcpkgJson.'builtin-baseline'
+          Write-Host "vcpkg baseline: $baseline"
+
+          # Runner has C:\vcpkg pre-installed but it may be shallow — fetch our baseline
+          if (Test-Path C:\vcpkg\.git) {
+            Push-Location C:\vcpkg
+            git fetch --depth=1 origin $baseline
+            Pop-Location
+          } else {
+            git clone https://github.com/microsoft/vcpkg.git C:\vcpkg
+          }
           C:\vcpkg\bootstrap-vcpkg.bat -disableMetrics
 
       - name: Download OBS Studio
