@@ -1,0 +1,83 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+env:
+  OBS_VERSION: "32.0.4"
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install vcpkg
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git C:\vcpkg
+          C:\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+
+      - name: Download OBS Studio
+        shell: pwsh
+        run: |
+          $obsZip = "OBS-Studio-${{ env.OBS_VERSION }}-Windows.zip"
+          $obsUrl = "https://github.com/obsproject/obs-studio/releases/download/${{ env.OBS_VERSION }}/$obsZip"
+          Write-Host "Downloading $obsUrl"
+          Invoke-WebRequest -Uri $obsUrl -OutFile $obsZip
+          Expand-Archive -Path $obsZip -DestinationPath C:\obs-studio-portable
+          # Find the actual obs.dll to determine the install root
+          $obsDll = Get-ChildItem -Path C:\obs-studio-portable -Recurse -Filter "obs.dll" | Select-Object -First 1
+          $obsRoot = $obsDll.Directory.Parent.Parent.FullName
+          Write-Host "OBS root: $obsRoot"
+          echo "OBS_DIR=$obsRoot" >> $env:GITHUB_ENV
+
+      - name: Configure CMake
+        run: |
+          cmake -B build -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE=C:\vcpkg\scripts\buildsystems\vcpkg.cmake `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DOBS_DIR="${{ env.OBS_DIR }}" `
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Package artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path artifact
+          Copy-Item build\plugin\Release\discord-bridge.dll artifact\
+          Copy-Item build\helper\Release\obs-discord-share.exe artifact\
+          # Copy Qt6 DLLs needed by the plugin
+          $qtBin = Get-ChildItem -Path build\vcpkg_installed -Recurse -Filter "Qt6Core.dll" | Select-Object -First 1
+          if ($qtBin) {
+            $qtDir = $qtBin.Directory.FullName
+            Copy-Item "$qtDir\Qt6Core.dll" artifact\ -ErrorAction SilentlyContinue
+            Copy-Item "$qtDir\Qt6Gui.dll" artifact\ -ErrorAction SilentlyContinue
+            Copy-Item "$qtDir\Qt6Widgets.dll" artifact\ -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: discord-bridge-${{ github.ref_name || github.sha }}
+          path: artifact/
+
+      - name: Create Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifact/discord-bridge.dll
+            artifact/obs-discord-share.exe
+          generate_release_notes: true
