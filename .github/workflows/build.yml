@@ -29,13 +29,20 @@ jobs:
 
       - name: Download OBS Studio
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $obsZip = "OBS-Studio-${{ env.OBS_VERSION }}-Windows.zip"
-          $obsUrl = "https://github.com/obsproject/obs-studio/releases/download/${{ env.OBS_VERSION }}/$obsZip"
-          Write-Host "Downloading $obsUrl"
-          Invoke-WebRequest -Uri $obsUrl -OutFile $obsZip
-          Expand-Archive -Path $obsZip -DestinationPath C:\obs-studio-portable
-          # Find the actual obs.dll to determine the install root
+          # Find the correct Windows zip asset name from the OBS release
+          $assets = gh release view ${{ env.OBS_VERSION }} --repo obsproject/obs-studio --json assets --jq '.assets[].name' | Out-String
+          $zipName = ($assets -split "`n" | Where-Object { $_ -match 'Windows.*\.zip$' } | Select-Object -First 1).Trim()
+          if (-not $zipName) {
+            Write-Error "Could not find Windows zip in OBS ${{ env.OBS_VERSION }} release. Available assets:`n$assets"
+            exit 1
+          }
+          Write-Host "Downloading $zipName"
+          gh release download ${{ env.OBS_VERSION }} --repo obsproject/obs-studio --pattern $zipName --dir .
+          Expand-Archive -Path $zipName -DestinationPath C:\obs-studio-portable
+          # Find obs.dll to determine the install root (bin/64bit/obs.dll -> root)
           $obsDll = Get-ChildItem -Path C:\obs-studio-portable -Recurse -Filter "obs.dll" | Select-Object -First 1
           $obsRoot = $obsDll.Directory.Parent.Parent.FullName
           Write-Host "OBS root: $obsRoot"
