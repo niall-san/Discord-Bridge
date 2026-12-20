@@ -4,10 +4,21 @@ on:
   push:
     tags:
       - 'v*'
+    # Building main keeps the vcpkg cache warm: GitHub only lets a tag's run
+    # restore caches saved by the default branch, not by other tags.
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
   workflow_dispatch:
 
 env:
   OBS_VERSION: "32.0.4"
+  # vcpkg stores the packages it builds (mainly Qt) here; actions/cache keeps
+  # the folder between runs so Qt is only compiled when vcpkg.json changes.
+  VCPKG_BINARY_CACHE: C:\vcpkg-binary-cache
+  VCPKG_BINARY_SOURCES: clear;files,C:\vcpkg-binary-cache,readwrite
 
 jobs:
   build:
@@ -23,6 +34,14 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.VCPKG_BINARY_CACHE }}
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-
 
       - name: Install vcpkg
         shell: pwsh
@@ -41,6 +60,7 @@ jobs:
             git clone https://github.com/microsoft/vcpkg.git C:\vcpkg
           }
           C:\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_BINARY_CACHE | Out-Null
 
       - name: Download OBS Studio
         shell: pwsh
