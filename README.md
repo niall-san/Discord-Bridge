@@ -37,7 +37,7 @@ OBS must use its Direct3D 11 renderer (the Windows default). The plugin and help
 ## Requirements
 
 - **Windows 10/11** (x64)
-- **OBS Studio 32.x**, using its **Direct3D 11** renderer (the Windows default: Settings → Advanced → Video → Renderer)
+- **OBS Studio 32 or 33**, using its **Direct3D 11** renderer (the Windows default: Settings → Advanced → Video → Renderer)
 - **Discord desktop app** (screen sharing a window with audio doesn't work from the browser version)
 
 ## Installing
@@ -45,11 +45,13 @@ OBS must use its Direct3D 11 renderer (the Windows default). The plugin and help
 ### From a release (recommended)
 
 1. Close OBS.
-2. Download `discord-bridge.dll` and `obs-discord-share.exe` from the [latest release](../../releases/latest).
-3. Copy **both** files into your OBS plugins folder, usually `C:\Program Files\obs-studio\obs-plugins\64bit\` (this needs administrator rights).
+2. Download `discord-bridge-windows-x64.zip` from the [latest release](../../releases/latest).
+3. Extract it into `C:\ProgramData\obs-studio\plugins\`, so you end up with `C:\ProgramData\obs-studio\plugins\discord-bridge\bin\64bit\discord-bridge.dll` (and `obs-discord-share.exe` next to it). Create the `plugins` folder if it doesn't exist. `ProgramData` is hidden by default: paste the path into File Explorer's address bar.
 4. Start OBS. The **Discord Bridge** dock should appear; if not, enable it under **Docks → Discord Bridge**.
 
-When updating, always replace both files together: the plugin and helper must come from the same version.
+When updating, replace the whole `discord-bridge` folder: the plugin and helper must come from the same version.
+
+> **Upgrading from an older install?** Earlier versions were copied into `C:\Program Files\obs-studio\obs-plugins\64bit\`, which OBS's Plugin Manager now marks as **Legacy**. Delete `discord-bridge.dll` and `obs-discord-share.exe` from there (needs administrator rights) so only the new copy loads.
 
 ### Building from source
 
@@ -67,11 +69,12 @@ CMake will automatically:
 - Download OBS 32.0.4 source headers
 - Generate import libraries from your installed OBS DLLs
 
-Then copy the two built files into your OBS plugins folder from an administrator PowerShell, and restart OBS:
+Then copy the two built files into OBS's plugin folder and restart OBS:
 
 ```powershell
-copy build\plugin\RelWithDebInfo\discord-bridge.dll  "C:\Program Files\obs-studio\obs-plugins\64bit\"
-copy build\helper\RelWithDebInfo\obs-discord-share.exe "C:\Program Files\obs-studio\obs-plugins\64bit\"
+$dest = "C:\ProgramData\obs-studio\plugins\discord-bridge\bin\64bit"
+New-Item -ItemType Directory -Force $dest | Out-Null
+Copy-Item build\plugin\RelWithDebInfo\discord-bridge.dll, build\helper\RelWithDebInfo\obs-discord-share.exe $dest
 ```
 
 ## Using it with Discord
@@ -110,7 +113,7 @@ The helper plays your OBS audio so Discord can capture it. If it plays to your n
 | No audio for viewers | Share the **window**, not the whole screen, and make sure audio sharing is enabled in Discord's share dialog. Check the dock's audio status shows **Active**. |
 | OBS lags or skips frames while a demanding game runs | Run OBS as administrator, which lets it raise its GPU priority, and lower the dock's preset. The dock's **dropped** counter shows frames the bridge skipped because the helper was busy. |
 | Shared HDR games still look too bright or dull | Make sure OBS's colour space is SDR (sRGB or Rec. 709) and adjust **SDR White Level** in Settings → Advanced → Video. |
-| The dock isn't there | Check both files are in `obs-plugins\64bit\` and that you're on OBS 32.x, then look under **Docks** in the menu bar. |
+| The dock isn't there | Check both files are in `C:\ProgramData\obs-studio\plugins\discord-bridge\bin\64bit\`, then look under **Docks** in the menu bar. OBS's log (Help → Log Files) shows lines starting with `[DiscordBridge]`. |
 
 ## Project Structure
 

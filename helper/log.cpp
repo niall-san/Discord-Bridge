@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstdarg>
 #include <ctime>
+#include <string>
+#include <share.h>
 
 namespace helper {
 
@@ -19,11 +21,27 @@ static FILE* g_log_file = nullptr;
 
 void logInit()
 {
-    // Open log file next to the executable
-    // TODO: Use a proper temp/appdata path
-    g_log_file = fopen("obs-discord-share.log", "a");
+    // Log next to the plugin's settings:
+    //   %APPDATA%\obs-studio\plugin_config\discord-bridge\obs-discord-share.log
+    // (the working directory is OBS's install folder, which isn't writable).
+    // The previous session's log is kept as obs-discord-share.prev.log.
+    wchar_t appdata[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH)
+        return;
+
+    std::wstring dir = std::wstring(appdata) + L"\\obs-studio\\plugin_config\\discord-bridge";
+    CreateDirectoryW((std::wstring(appdata) + L"\\obs-studio").c_str(), nullptr);
+    CreateDirectoryW((std::wstring(appdata) + L"\\obs-studio\\plugin_config").c_str(), nullptr);
+    CreateDirectoryW(dir.c_str(), nullptr);
+
+    std::wstring path = dir + L"\\obs-discord-share.log";
+    std::wstring prev = dir + L"\\obs-discord-share.prev.log";
+    MoveFileExW(path.c_str(), prev.c_str(), MOVEFILE_REPLACE_EXISTING);
+
+    g_log_file = _wfsopen(path.c_str(), L"w", _SH_DENYWR);
     if (g_log_file) {
-        fprintf(g_log_file, "\n=== Session started ===\n");
+        fprintf(g_log_file, "=== Session started ===\n");
         fflush(g_log_file);
     }
 }

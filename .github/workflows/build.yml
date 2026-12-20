@@ -17,7 +17,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
@@ -74,29 +74,23 @@ jobs:
       - name: Package artifacts
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path artifact
-          Copy-Item build\plugin\Release\discord-bridge.dll artifact\
-          Copy-Item build\helper\Release\obs-discord-share.exe artifact\
-          # Copy Qt6 DLLs needed by the plugin
-          $qtBin = Get-ChildItem -Path build\vcpkg_installed -Recurse -Filter "Qt6Core.dll" | Select-Object -First 1
-          if ($qtBin) {
-            $qtDir = $qtBin.Directory.FullName
-            Copy-Item "$qtDir\Qt6Core.dll" artifact\ -ErrorAction SilentlyContinue
-            Copy-Item "$qtDir\Qt6Gui.dll" artifact\ -ErrorAction SilentlyContinue
-            Copy-Item "$qtDir\Qt6Widgets.dll" artifact\ -ErrorAction SilentlyContinue
-          }
+          # OBS 32+ layout: %ProgramData%\obs-studio\plugins\<module>\bin\64bit\
+          # (Qt comes from OBS itself, so no Qt DLLs are shipped)
+          $bin = "artifact\discord-bridge\bin\64bit"
+          New-Item -ItemType Directory -Force -Path $bin, "artifact\discord-bridge\data" | Out-Null
+          Copy-Item build\plugin\Release\discord-bridge.dll $bin
+          Copy-Item build\helper\Release\obs-discord-share.exe $bin
+          Compress-Archive -Path artifact\discord-bridge -DestinationPath discord-bridge-windows-x64.zip
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: discord-bridge-${{ github.ref_name || github.sha }}
-          path: artifact/
+          path: discord-bridge-windows-x64.zip
 
       - name: Create Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
-          files: |
-            artifact/discord-bridge.dll
-            artifact/obs-discord-share.exe
+          files: discord-bridge-windows-x64.zip
           generate_release_notes: true
