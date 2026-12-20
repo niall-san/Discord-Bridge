@@ -39,7 +39,7 @@ static void onFrontendEvent(enum obs_frontend_event event, void* /*param*/)
 // ---------------------------------------------------------------------------
 bool obs_module_load()
 {
-    bridge::bridge_log(LOG_INFO, "Loading Discord Bridge plugin v0.2.0");
+    bridge::bridge_log(LOG_INFO, "Loading Discord Bridge plugin v0.2.1");
 
     // Create the dock widget
     // Note: We can't register the dock here because OBS frontend may not
