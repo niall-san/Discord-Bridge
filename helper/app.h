@@ -38,8 +38,9 @@ private:
     // Handle incoming control messages from the plugin
     void onControlMessage(const bridge::MessageHeader& header, const void* payload);
 
-    // Handle incoming video frames from shared memory
-    void onVideoFrame(const uint8_t* data, uint32_t width, uint32_t height, uint32_t stride);
+    // Render-thread tick: apply pending resize/clear, show new frame if any.
+    // All D3D work happens here, on the IPC video thread.
+    void onVideoTick(const VideoFrameInfo* frame);
 
     // Handle incoming audio data from shared memory
     void onAudioData(const float* data, uint32_t frame_count);
@@ -52,6 +53,15 @@ private:
     uint32_t     target_width_  = bridge::DEFAULT_WIDTH;
     uint32_t     target_height_ = bridge::DEFAULT_HEIGHT;
     std::atomic<bool> shutdown_requested_{false};
+
+    // Requests from other threads to the render thread
+    std::atomic<uint64_t> pending_resize_{0};   // (w << 32) | h, 0 = none
+    std::atomic<bool>     clear_requested_{true};
+
+    // Render-thread state
+    bool     textures_open_      = false;
+    uint32_t opened_generation_  = 0;
+    uint32_t reopen_backoff_     = 0;
 };
 
 } // namespace helper

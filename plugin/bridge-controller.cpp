@@ -50,9 +50,22 @@ bool BridgeController::start(const BridgeSettings& settings)
         return false;
     }
 
+    // Step 1b: Create the shared GPU textures and publish their handles +
+    // OBS's adapter before the helper starts (it picks its GPU from them).
+    if (!video_capture_.init(&ipc_, settings_.width, settings_.height, settings_.fps)) {
+        bridge_log(LOG_ERROR, "Failed to create shared video textures");
+        ipc_.disconnect();
+        {
+            std::lock_guard<std::mutex> lock(status_mutex_);
+            status_.error_message = "Failed to create shared video textures";
+        }
+        return false;
+    }
+
     // Step 2: Launch helper process
     if (!launchHelper()) {
         bridge_log(LOG_ERROR, "Failed to launch helper process");
+        video_capture_.stop();
         ipc_.disconnect();
         {
             std::lock_guard<std::mutex> lock(status_mutex_);
@@ -68,6 +81,7 @@ bool BridgeController::start(const BridgeSettings& settings)
     if (!ipc_.connectPipe()) {
         bridge_log(LOG_ERROR, "Failed to connect to helper pipe");
         terminateHelper();
+        video_capture_.stop();
         ipc_.disconnect();
         {
             std::lock_guard<std::mutex> lock(status_mutex_);
@@ -79,8 +93,9 @@ bool BridgeController::start(const BridgeSettings& settings)
     // Step 4: Handshake
     if (!performHandshake()) {
         bridge_log(LOG_ERROR, "IPC handshake failed");
-        ipc_.disconnect();
         terminateHelper();
+        video_capture_.stop();
+        ipc_.disconnect();
         {
             std::lock_guard<std::mutex> lock(status_mutex_);
             status_.error_message = "IPC handshake failed";
@@ -94,26 +109,16 @@ bool BridgeController::start(const BridgeSettings& settings)
         // Non-fatal — continue anyway
     }
 
-    // Step 6: Start video capture
+    // Step 6: Start video capture (renders on OBS's graphics thread, GPU only)
     bool video_ok = video_capture_.start(
-        settings_.video_mode, settings_.width, settings_.height, settings_.fps,
-        settings_.scene_name.c_str(), settings_.source_name.c_str(),
-        [this](const uint8_t* data, uint32_t w, uint32_t h, uint32_t stride, uint64_t ts) {
-            // Called on OBS video thread — write frame to shared memory
-            if (!ipc_.writeVideoFrame(data, w, h, stride, ts)) {
-                // Frame dropped
-                std::lock_guard<std::mutex> lock(status_mutex_);
-                status_.frames_dropped++;
-            } else {
-                std::lock_guard<std::mutex> lock(status_mutex_);
-                status_.frames_sent++;
-            }
-        });
+        settings_.video_mode,
+        settings_.scene_name.c_str(), settings_.source_name.c_str());
 
     if (!video_ok) {
         bridge_log(LOG_ERROR, "Failed to start video capture");
-        ipc_.disconnect();
         terminateHelper();
+        video_capture_.stop();
+        ipc_.disconnect();
         {
             std::lock_guard<std::mutex> lock(status_mutex_);
             status_.error_message = "Failed to start video capture";
@@ -223,8 +228,16 @@ void BridgeController::stop()
 // ---------------------------------------------------------------------------
 BridgeStatus BridgeController::getStatus() const
 {
-    std::lock_guard<std::mutex> lock(status_mutex_);
-    return status_;
+    BridgeStatus s;
+    {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        s = status_;
+    }
+    if (s.running) {
+        s.frames_sent    = static_cast<uint32_t>(video_capture_.framesRendered());
+        s.frames_dropped = static_cast<uint32_t>(video_capture_.framesDropped());
+    }
+    return s;
 }
 
 void BridgeController::setStatusCallback(StatusCallback callback)
@@ -391,8 +404,7 @@ void BridgeController::heartbeatLoop()
             {
                 std::lock_guard<std::mutex> lock(callback_mutex_);
                 if (status_callback_) {
-                    std::lock_guard<std::mutex> slock(status_mutex_);
-                    status_callback_(status_);
+                    status_callback_(getStatus());
                 }
             }
             break;
@@ -418,8 +430,7 @@ void BridgeController::heartbeatLoop()
         {
             std::lock_guard<std::mutex> lock(callback_mutex_);
             if (status_callback_) {
-                std::lock_guard<std::mutex> slock(status_mutex_);
-                status_callback_(status_);
+                status_callback_(getStatus());
             }
         }
     }

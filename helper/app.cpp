@@ -34,21 +34,15 @@ bool App::init()
         return false;
     }
 
-    // 2. Initialize renderer
-    if (!renderer_.init(window_.hwnd(), target_width_, target_height_)) {
-        HLOG_ERROR("Failed to initialize renderer");
-        return false;
-    }
-
-    // 3. Initialize audio player
+    // 2. Audio first, so a CONFIGURE arriving on the pipe thread never races it
     if (!audio_.init(bridge::AUDIO_SAMPLE_RATE, bridge::AUDIO_CHANNELS)) {
         HLOG_WARNING("Failed to initialize audio — continuing without audio");
-        // Non-fatal: video will still work
     }
+    audio_.start();
 
-    // 4. Set up IPC handlers
-    ipc_.setVideoHandler([this](const uint8_t* data, uint32_t w, uint32_t h, uint32_t stride) {
-        onVideoFrame(data, w, h, stride);
+    // 3. IPC handlers
+    ipc_.setVideoHandler([this](const VideoFrameInfo* frame) {
+        onVideoTick(frame);
     });
 
     ipc_.setAudioHandler([this](const float* data, uint32_t frame_count) {
@@ -59,14 +53,13 @@ bool App::init()
         onControlMessage(header, payload);
     });
 
-    // 5. Start pipe server (waits for plugin to connect)
+    // 4. Start pipe server early — the plugin connects ~500 ms after launch
     if (!ipc_.startPipeServer()) {
         HLOG_ERROR("Failed to start IPC pipe server");
         return false;
     }
 
-    // 6. Open shared memory (created by plugin before launching us)
-    // Retry a few times since the plugin may have just created it
+    // 5. Open shared memory (created by the plugin before launching us).
     bool shmem_ok = false;
     for (int attempt = 0; attempt < 10; attempt++) {
         if (ipc_.openSharedMemory()) {
@@ -76,17 +69,23 @@ bool App::init()
         Sleep(200);
     }
 
-    if (!shmem_ok) {
-        HLOG_WARNING("Could not open shared memory yet — will retry when data arrives");
-        // Non-fatal: the pipe server will still accept connections.
-        // Shared memory might be created by the plugin slightly later.
-    } else {
-        // Start reader threads
-        ipc_.startReadThreads();
+    // 6. Renderer on OBS's GPU (shared textures only open on that adapter)
+    LUID luid = {};
+    bool have_luid = shmem_ok && ipc_.readAdapterLuid(luid);
+    if (!renderer_.init(window_.hwnd(), target_width_, target_height_,
+                        have_luid ? &luid : nullptr)) {
+        HLOG_ERROR("Failed to initialize renderer");
+        return false;
     }
 
-    // 7. Start audio playback
-    audio_.start();
+    if (!shmem_ok) {
+        HLOG_WARNING("Could not open shared memory — no video will be shown");
+        renderer_.draw();       // black; no render thread exists in this case
+        renderer_.present();
+    } else {
+        // 7. Start reader threads (the video thread becomes the render thread)
+        ipc_.startReadThreads();
+    }
 
     HLOG_INFO("Helper application initialized");
     return true;
@@ -99,36 +98,22 @@ int App::run()
 {
     HLOG_INFO("Entering main loop");
 
-    // Render an initial black frame
-    renderer_.renderFrame(nullptr, 0, 0);
-    renderer_.present();
+    while (!shutdown_requested_.load() && ipc_.isRunning()) {
+        // Sleep until a window message arrives (or 100 ms to re-check state)
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 100, QS_ALLINPUT);
 
-    while (!shutdown_requested_.load()) {
-        // Process Win32 messages
         if (!window_.processMessages()) {
             HLOG_INFO("WM_QUIT received");
             break;
         }
 
-        // Handle window resize
+        // Hand resizes to the render thread (D3D is only used there)
         if (window_.wasResized()) {
             uint32_t cw = window_.clientWidth();
             uint32_t ch = window_.clientHeight();
-            if (cw > 0 && ch > 0) {
-                renderer_.resize(cw, ch);
-                HLOG_DEBUG("Window resized to %ux%u", cw, ch);
-            }
+            if (cw > 0 && ch > 0)
+                pending_resize_.store((static_cast<uint64_t>(cw) << 32) | ch);
         }
-
-        // The actual rendering happens in onVideoFrame (called from IPC thread).
-        // Here we just present at a steady rate if no new frames arrive.
-        // TODO: Consider a more sophisticated frame pacing strategy.
-        // For now, present is called from onVideoFrame, so the main loop just
-        // needs to pump messages and handle resize.
-
-        // Sleep briefly to avoid busy-waiting.
-        // The real frame rate is driven by the IPC video events.
-        Sleep(1);
     }
 
     HLOG_INFO("Exiting main loop");
@@ -198,9 +183,7 @@ void App::onControlMessage(const bridge::MessageHeader& header, const void* payl
 
     case bridge::MessageType::STOP_CAPTURE:
         HLOG_INFO("Received STOP_CAPTURE");
-        // Render black frame
-        renderer_.renderFrame(nullptr, 0, 0);
-        renderer_.present();
+        clear_requested_.store(true);   // render thread draws black
         break;
 
     default:
@@ -210,18 +193,43 @@ void App::onControlMessage(const bridge::MessageHeader& header, const void* payl
 }
 
 // ---------------------------------------------------------------------------
-// Video frame handler (called from IPC video reader thread)
+// Render tick (IPC video thread — the only thread that touches D3D after init)
 // ---------------------------------------------------------------------------
-void App::onVideoFrame(const uint8_t* data, uint32_t width, uint32_t height, uint32_t stride)
+void App::onVideoTick(const VideoFrameInfo* frame)
 {
-    // Render the frame and present it
-    // NOTE: This is called from the IPC reader thread, not the main thread.
-    // DX11 device context is single-threaded by default, but since we're not
-    // doing concurrent D3D work from the main thread, this is safe for MVP.
-    // TODO: For robustness, consider deferring rendering to the main thread
-    // and just copying frame data here.
-    renderer_.renderFrame(data, width, height);
-    renderer_.present(false);  // no vsync — present as fast as frames arrive
+    bool redraw = false;
+
+    if (uint64_t r = pending_resize_.exchange(0)) {
+        uint32_t w = static_cast<uint32_t>(r >> 32);
+        uint32_t h = static_cast<uint32_t>(r & 0xFFFFFFFFu);
+        if (renderer_.resize(w, h))
+            HLOG_DEBUG("Window resized to %ux%u", w, h);
+        redraw = true;
+    }
+
+    if (clear_requested_.exchange(false)) {
+        renderer_.clearFrame();
+        redraw = true;
+    }
+
+    if (frame) {
+        bool need_open = !textures_open_ || frame->generation != opened_generation_;
+        if (need_open && (frame->generation != opened_generation_ || reopen_backoff_ == 0)) {
+            textures_open_     = renderer_.openSharedTextures(frame->handles, frame->texture_count);
+            opened_generation_ = frame->generation;
+            reopen_backoff_    = textures_open_ ? 0 : 60;  // retry ~1 s later on failure
+        } else if (reopen_backoff_ > 0) {
+            reopen_backoff_--;
+        }
+
+        if (textures_open_ && renderer_.copySharedFrame(frame->index))
+            redraw = true;
+    }
+
+    if (redraw) {
+        renderer_.draw();
+        renderer_.present(false);
+    }
 }
 
 // ---------------------------------------------------------------------------

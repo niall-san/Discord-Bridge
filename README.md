@@ -6,9 +6,11 @@ Discord Bridge is a Windows-only OBS plugin that captures your OBS program outpu
 
 ## How It Works
 
-1. **OBS Plugin** (`discord-bridge.dll`) — Loads inside OBS as a dock panel. Captures video frames and audio from OBS's output pipeline, writes them to shared memory.
-2. **Helper Process** (`obs-discord-share.exe`) — A small Win32 window that reads from shared memory and renders the frames via DirectX 11 + plays audio via WASAPI. This is the window you share in Discord.
-3. **IPC** — Named shared memory + events for video/audio data, named pipe for control messages.
+1. **OBS Plugin** (`discord-bridge.dll`) — Loads inside OBS as a dock panel. After OBS composites each frame, it draws the program output (scaled on the GPU) into a ring of shared Direct3D 11 textures, and writes audio from the main mix to shared memory.
+2. **Helper Process** (`obs-discord-share.exe`) — A small Win32 window that opens those shared textures on the same GPU, copies the newest one and presents it via DirectX 11, and plays audio via WASAPI. This is the window you share in Discord.
+3. **IPC** — Video frames never leave the GPU: only texture handles and frame counters go through shared memory (keyed mutexes guard each texture). Audio uses a shared-memory ring buffer; a named pipe carries control messages.
+
+OBS must use its Direct3D 11 renderer (the Windows default). The plugin and helper must come from the same build.
 
 ## Features
 

@@ -1,16 +1,15 @@
 // ============================================================================
 // renderer.cpp — DirectX 11 renderer implementation
 // ============================================================================
-// Renders BGRA frames received from the OBS plugin into the helper window.
-// Uses a simple fullscreen quad approach: upload BGRA data to a texture,
-// draw a screen-filling triangle with the texture sampled.
+// Opens the D3D11 textures OBS renders into (shared across processes),
+// copies the newest one to a local texture and draws it with a
+// screen-filling triangle. Pixel data never touches the CPU.
 // ============================================================================
 
 #include "renderer.h"
 #include "log.h"
 #include <d3dcompiler.h>
 #include <cstring>
-#include <vector>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -53,49 +52,93 @@ Renderer::~Renderer()
 }
 
 // ---------------------------------------------------------------------------
+// Pick the adapter matching OBS's LUID (null if not found)
+// ---------------------------------------------------------------------------
+static ComPtr<IDXGIAdapter1> findAdapter(const LUID* luid)
+{
+    if (!luid) return nullptr;
+
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+        return nullptr;
+
+    ComPtr<IDXGIAdapter1> adapter;
+    for (UINT i = 0; factory->EnumAdapters1(i, adapter.ReleaseAndGetAddressOf()) != DXGI_ERROR_NOT_FOUND; i++) {
+        DXGI_ADAPTER_DESC1 desc = {};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) &&
+            desc.AdapterLuid.LowPart == luid->LowPart &&
+            desc.AdapterLuid.HighPart == luid->HighPart) {
+            HLOG_INFO("Using OBS adapter: %ls", desc.Description);
+            return adapter;
+        }
+    }
+    HLOG_WARNING("OBS adapter LUID %08X:%08X not found, using default adapter",
+                 (uint32_t)luid->HighPart, (uint32_t)luid->LowPart);
+    return nullptr;
+}
+
+// ---------------------------------------------------------------------------
 // Initialize DX11
 // ---------------------------------------------------------------------------
-bool Renderer::init(HWND hwnd, uint32_t width, uint32_t height)
+bool Renderer::init(HWND hwnd, uint32_t width, uint32_t height, const LUID* adapter_luid)
 {
     if (initialized_) return true;
 
     HLOG_INFO("Initializing DX11 renderer: %ux%u", width, height);
-
-    // Create device and swap chain
-    DXGI_SWAP_CHAIN_DESC scd = {};
-    scd.BufferCount       = 2;
-    scd.BufferDesc.Width  = width;
-    scd.BufferDesc.Height = height;
-    scd.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; // Matches BGRA
-    scd.BufferDesc.RefreshRate.Numerator   = 60;
-    scd.BufferDesc.RefreshRate.Denominator = 1;
-    scd.BufferUsage       = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    scd.OutputWindow      = hwnd;
-    scd.SampleDesc.Count  = 1;
-    scd.Windowed          = TRUE;
-    scd.SwapEffect        = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
     UINT flags = 0;
 #ifdef _DEBUG
     flags |= D3D11_CREATE_DEVICE_DEBUG;
 #endif
 
-    D3D_FEATURE_LEVEL feature_level;
-    HRESULT hr = D3D11CreateDeviceAndSwapChain(
-        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-        flags, nullptr, 0, D3D11_SDK_VERSION,
-        &scd, swap_chain_.GetAddressOf(),
-        device_.GetAddressOf(), &feature_level,
-        context_.GetAddressOf());
+    ComPtr<IDXGIAdapter1> adapter = findAdapter(adapter_luid);
 
+    D3D_FEATURE_LEVEL feature_level;
+    HRESULT hr = D3D11CreateDevice(
+        adapter.Get(),
+        adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
+        nullptr, flags, nullptr, 0, D3D11_SDK_VERSION,
+        device_.GetAddressOf(), &feature_level, context_.GetAddressOf());
     if (FAILED(hr)) {
-        HLOG_ERROR("D3D11CreateDeviceAndSwapChain failed: 0x%08X", hr);
+        HLOG_ERROR("D3D11CreateDevice failed: 0x%08X", hr);
+        return false;
+    }
+    HLOG_INFO("DX11 device created (feature level: 0x%X)", feature_level);
+
+    // Swap chain from the device's own factory
+    ComPtr<IDXGIDevice1> dxgi_device;
+    ComPtr<IDXGIAdapter> dev_adapter;
+    ComPtr<IDXGIFactory> factory;
+    if (FAILED(device_.As(&dxgi_device)) ||
+        FAILED(dxgi_device->GetAdapter(dev_adapter.GetAddressOf())) ||
+        FAILED(dev_adapter->GetParent(IID_PPV_ARGS(&factory)))) {
+        HLOG_ERROR("Failed to get DXGI factory from device");
         return false;
     }
 
-    HLOG_INFO("DX11 device created (feature level: 0x%X)", feature_level);
+    // Don't queue frames behind a busy GPU — show the newest one.
+    dxgi_device->SetMaximumFrameLatency(1);
 
-    // Create render target view
+    DXGI_SWAP_CHAIN_DESC scd = {};
+    scd.BufferCount       = 2;
+    scd.BufferDesc.Width  = width;
+    scd.BufferDesc.Height = height;
+    scd.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    scd.BufferUsage       = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.OutputWindow      = hwnd;
+    scd.SampleDesc.Count  = 1;
+    scd.Windowed          = TRUE;
+    scd.SwapEffect        = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+    hr = factory->CreateSwapChain(device_.Get(), &scd, swap_chain_.GetAddressOf());
+    if (FAILED(hr)) {
+        HLOG_ERROR("CreateSwapChain failed: 0x%08X", hr);
+        return false;
+    }
+    factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+
+    back_width_  = width;
+    back_height_ = height;
     if (!createRenderTarget()) return false;
 
     // Compile shaders
@@ -112,7 +155,7 @@ bool Renderer::init(HWND hwnd, uint32_t width, uint32_t height)
 
     hr = D3DCompile(g_shader_source, strlen(g_shader_source), "shader",
                     nullptr, nullptr, "PSMain", "ps_4_0", 0, 0,
-                    ps_blob.GetAddressOf(), error_blob.GetAddressOf());
+                    ps_blob.GetAddressOf(), error_blob.ReleaseAndGetAddressOf());
     if (FAILED(hr)) {
         HLOG_ERROR("Pixel shader compile failed: %s",
                    error_blob ? (const char*)error_blob->GetBufferPointer() : "unknown");
@@ -129,7 +172,7 @@ bool Renderer::init(HWND hwnd, uint32_t width, uint32_t height)
                                     pixel_shader_.GetAddressOf());
     if (FAILED(hr)) return false;
 
-    // Create sampler (bilinear filtering for scaling)
+    // Sampler (bilinear filtering for window scaling)
     D3D11_SAMPLER_DESC sd = {};
     sd.Filter   = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -148,7 +191,7 @@ bool Renderer::init(HWND hwnd, uint32_t width, uint32_t height)
 // ---------------------------------------------------------------------------
 bool Renderer::resize(uint32_t width, uint32_t height)
 {
-    if (!initialized_ || (width == 0 && height == 0))
+    if (!initialized_ || width == 0 || height == 0)
         return false;
 
     releaseRenderTarget();
@@ -160,73 +203,112 @@ bool Renderer::resize(uint32_t width, uint32_t height)
         return false;
     }
 
+    back_width_  = width;
+    back_height_ = height;
     return createRenderTarget();
 }
 
 // ---------------------------------------------------------------------------
-// Render a frame
+// Shared textures
 // ---------------------------------------------------------------------------
-void Renderer::renderFrame(const uint8_t* bgra_data, uint32_t width, uint32_t height)
+void Renderer::closeSharedTextures()
 {
-    if (!initialized_) return;
+    for (uint32_t i = 0; i < bridge::VIDEO_TEXTURE_COUNT; i++) {
+        shared_mutex_[i].Reset();
+        shared_tex_[i].Reset();
+    }
+    shared_count_ = 0;
+}
 
-    // Upload new frame data to texture
-    if (bgra_data && width > 0 && height > 0) {
-        // Recreate texture if size changed
-        if (width != frame_width_ || height != frame_height_ || !frame_texture_) {
-            if (!createFrameTexture(width, height))
-                return;
+bool Renderer::openSharedTextures(const uint32_t* handles, uint32_t count)
+{
+    if (!initialized_) return false;
+
+    closeSharedTextures();
+    if (count == 0 || count > bridge::VIDEO_TEXTURE_COUNT)
+        return false;
+
+    for (uint32_t i = 0; i < count; i++) {
+        HANDLE h = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handles[i]));
+        HRESULT hr = device_->OpenSharedResource(h, IID_PPV_ARGS(&shared_tex_[i]));
+        if (FAILED(hr)) {
+            HLOG_ERROR("OpenSharedResource(%u) failed: 0x%08X", i, hr);
+            closeSharedTextures();
+            return false;
         }
-
-        // Update texture data
-        D3D11_MAPPED_SUBRESOURCE mapped;
-        HRESULT hr = context_->Map(frame_texture_.Get(), 0,
-                                   D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-        if (SUCCEEDED(hr)) {
-            uint32_t src_stride = width * 4;
-            if (mapped.RowPitch == src_stride) {
-                memcpy(mapped.pData, bgra_data, (size_t)src_stride * height);
-            } else {
-                // Copy row by row if pitch differs
-                for (uint32_t y = 0; y < height; y++) {
-                    memcpy((uint8_t*)mapped.pData + y * mapped.RowPitch,
-                           bgra_data + y * src_stride,
-                           src_stride);
-                }
-            }
-            context_->Unmap(frame_texture_.Get(), 0);
-            has_frame_ = true;
+        hr = shared_tex_[i].As(&shared_mutex_[i]);
+        if (FAILED(hr)) {
+            HLOG_ERROR("Shared texture %u has no keyed mutex: 0x%08X", i, hr);
+            closeSharedTextures();
+            return false;
         }
     }
 
-    // Render
+    D3D11_TEXTURE2D_DESC desc = {};
+    shared_tex_[0]->GetDesc(&desc);
+    if (!createFrameTexture(desc.Width, desc.Height)) {
+        closeSharedTextures();
+        return false;
+    }
+
+    shared_count_ = count;
+    HLOG_INFO("Opened %u shared textures (%ux%u, format %u)",
+              count, desc.Width, desc.Height, desc.Format);
+    return true;
+}
+
+bool Renderer::copySharedFrame(uint32_t index)
+{
+    if (!initialized_ || index >= shared_count_ || !frame_texture_)
+        return false;
+
+    // The plugin never writes the texture it last published, so this is
+    // normally uncontended. Short timeout so a hiccup can't stall us.
+    HRESULT hr = shared_mutex_[index]->AcquireSync(0, 10);
+    if (hr != S_OK)
+        return false;
+
+    context_->CopyResource(frame_texture_.Get(), shared_tex_[index].Get());
+    shared_mutex_[index]->ReleaseSync(0);
+
+    has_frame_ = true;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Draw
+// ---------------------------------------------------------------------------
+void Renderer::draw()
+{
+    if (!initialized_ || !rtv_) return;
+
     float clear_color[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     context_->ClearRenderTargetView(rtv_.Get(), clear_color);
 
-    if (has_frame_ && frame_srv_) {
-        // Set up pipeline for fullscreen quad
-        context_->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
+    if (!has_frame_ || !frame_srv_)
+        return;
 
-        // Set viewport
-        D3D11_VIEWPORT vp = {};
-        DXGI_SWAP_CHAIN_DESC desc;
-        swap_chain_->GetDesc(&desc);
-        vp.Width    = (float)desc.BufferDesc.Width;
-        vp.Height   = (float)desc.BufferDesc.Height;
-        vp.MaxDepth = 1.0f;
-        context_->RSSetViewports(1, &vp);
+    context_->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
 
-        context_->VSSetShader(vertex_shader_.Get(), nullptr, 0);
-        context_->PSSetShader(pixel_shader_.Get(), nullptr, 0);
-        context_->PSSetShaderResources(0, 1, frame_srv_.GetAddressOf());
-        context_->PSSetSamplers(0, 1, sampler_.GetAddressOf());
+    D3D11_VIEWPORT vp = {};
+    vp.Width    = (float)back_width_;
+    vp.Height   = (float)back_height_;
+    vp.MaxDepth = 1.0f;
+    context_->RSSetViewports(1, &vp);
 
-        context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(vertex_shader_.Get(), nullptr, 0);
+    context_->PSSetShader(pixel_shader_.Get(), nullptr, 0);
+    context_->PSSetShaderResources(0, 1, frame_srv_.GetAddressOf());
+    context_->PSSetSamplers(0, 1, sampler_.GetAddressOf());
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-        // Draw fullscreen triangle (3 vertices, no vertex buffer — generated in VS)
-        context_->Draw(3, 0);
-    }
-    // else: cleared to black (no frame yet)
+    // Fullscreen triangle (3 vertices, generated in VS)
+    context_->Draw(3, 0);
+
+    // Unbind so CopyResource into frame_texture_ next frame isn't hazarded
+    ID3D11ShaderResourceView* null_srv = nullptr;
+    context_->PSSetShaderResources(0, 1, &null_srv);
 }
 
 // ---------------------------------------------------------------------------
@@ -244,6 +326,7 @@ void Renderer::present(bool vsync)
 void Renderer::shutdown()
 {
     releaseRenderTarget();
+    closeSharedTextures();
     frame_srv_.Reset();
     frame_texture_.Reset();
     vertex_shader_.Reset();
@@ -287,17 +370,20 @@ bool Renderer::createFrameTexture(uint32_t width, uint32_t height)
 {
     frame_srv_.Reset();
     frame_texture_.Reset();
+    has_frame_ = false;
 
+    // OBS's shared textures are B8G8R8A8_TYPELESS. Use the same resource
+    // format so CopyResource is always valid, and view it as UNORM: the
+    // values are already sRGB-encoded, matching the UNORM back buffer.
     D3D11_TEXTURE2D_DESC td = {};
     td.Width            = width;
     td.Height           = height;
     td.MipLevels        = 1;
     td.ArraySize        = 1;
-    td.Format           = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.Format           = DXGI_FORMAT_B8G8R8A8_TYPELESS;
     td.SampleDesc.Count = 1;
-    td.Usage            = D3D11_USAGE_DYNAMIC;
+    td.Usage            = D3D11_USAGE_DEFAULT;
     td.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
-    td.CPUAccessFlags   = D3D11_CPU_ACCESS_WRITE;
 
     HRESULT hr = device_->CreateTexture2D(&td, nullptr, frame_texture_.GetAddressOf());
     if (FAILED(hr)) {
@@ -305,7 +391,11 @@ bool Renderer::createFrameTexture(uint32_t width, uint32_t height)
         return false;
     }
 
-    hr = device_->CreateShaderResourceView(frame_texture_.Get(), nullptr,
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvd = {};
+    srvd.Format              = DXGI_FORMAT_B8G8R8A8_UNORM;
+    srvd.ViewDimension       = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvd.Texture2D.MipLevels = 1;
+    hr = device_->CreateShaderResourceView(frame_texture_.Get(), &srvd,
                                            frame_srv_.GetAddressOf());
     if (FAILED(hr)) {
         HLOG_ERROR("CreateSRV for frame failed: 0x%08X", hr);
@@ -316,25 +406,6 @@ bool Renderer::createFrameTexture(uint32_t width, uint32_t height)
     frame_height_ = height;
     HLOG_INFO("Frame texture created: %ux%u", width, height);
     return true;
-}
-
-void Renderer::renderTestPattern()
-{
-    // Generate a simple gradient test pattern
-    if (frame_width_ == 0 || frame_height_ == 0) return;
-
-    std::vector<uint8_t> test_data(frame_width_ * frame_height_ * 4);
-    for (uint32_t y = 0; y < frame_height_; y++) {
-        for (uint32_t x = 0; x < frame_width_; x++) {
-            uint32_t idx = (y * frame_width_ + x) * 4;
-            test_data[idx + 0] = (uint8_t)(x * 255 / frame_width_);   // B
-            test_data[idx + 1] = (uint8_t)(y * 255 / frame_height_);  // G
-            test_data[idx + 2] = 128;                                   // R
-            test_data[idx + 3] = 255;                                   // A
-        }
-    }
-
-    renderFrame(test_data.data(), frame_width_, frame_height_);
 }
 
 } // namespace helper

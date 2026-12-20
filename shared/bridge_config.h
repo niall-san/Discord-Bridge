@@ -14,7 +14,7 @@ namespace bridge {
 // ---------------------------------------------------------------------------
 // Protocol version — increment when shared structs change
 // ---------------------------------------------------------------------------
-constexpr uint32_t PROTOCOL_VERSION = 1;
+constexpr uint32_t PROTOCOL_VERSION = 2;  // v2: GPU shared textures
 
 // ---------------------------------------------------------------------------
 // Named pipe for control messages (config, start/stop, heartbeat, status)
@@ -24,7 +24,7 @@ constexpr uint32_t PIPE_BUFFER_SIZE = 4096;   // bytes for pipe read/write buffe
 constexpr uint32_t PIPE_TIMEOUT_MS  = 5000;   // connect timeout
 
 // ---------------------------------------------------------------------------
-// Named shared memory for video frames (double-buffered BGRA)
+// Named shared memory for video frame metadata (texture handles, counters)
 // ---------------------------------------------------------------------------
 constexpr const wchar_t* VIDEO_SHMEM_NAME = L"Local\\obs-discord-bridge-video";
 constexpr const wchar_t* VIDEO_EVENT_NAME = L"Local\\obs-discord-bridge-video-ready";
@@ -50,11 +50,9 @@ constexpr uint32_t MAX_WIDTH          = 2560;  // 1440p max for Discord Nitro
 constexpr uint32_t MAX_HEIGHT         = 1440;
 constexpr uint32_t BYTES_PER_PIXEL    = 4;     // BGRA
 
-// Video shared memory sizing: header + 2 frame buffers at max resolution
-// Max frame size = 2560 * 1440 * 4 = ~14.7 MB, two buffers = ~29.5 MB + header
+// Video shared memory holds only a header: frames travel as shared GPU textures.
 constexpr uint32_t VIDEO_HEADER_SIZE  = 256;   // padded header
-constexpr uint64_t MAX_FRAME_SIZE     = static_cast<uint64_t>(MAX_WIDTH) * MAX_HEIGHT * BYTES_PER_PIXEL;
-constexpr uint64_t VIDEO_SHMEM_SIZE   = VIDEO_HEADER_SIZE + (MAX_FRAME_SIZE * 2);
+constexpr uint64_t VIDEO_SHMEM_SIZE   = VIDEO_HEADER_SIZE;
 
 // ---------------------------------------------------------------------------
 // Audio defaults and limits

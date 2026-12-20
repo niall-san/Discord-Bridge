@@ -122,6 +122,25 @@ bool IPCServer::openSharedMemory()
 }
 
 // ---------------------------------------------------------------------------
+// Adapter LUID
+// ---------------------------------------------------------------------------
+bool IPCServer::readAdapterLuid(LUID& luid) const
+{
+    if (!video_view_) return false;
+    auto* vhdr = reinterpret_cast<const bridge::SharedVideoHeader*>(video_view_);
+    if (vhdr->version != bridge::PROTOCOL_VERSION) {
+        HLOG_ERROR("Video header version %u != expected %u (plugin/helper mismatch)",
+                   vhdr->version, bridge::PROTOCOL_VERSION);
+        return false;
+    }
+    if (vhdr->adapter_luid_low == 0 && vhdr->adapter_luid_high == 0)
+        return false;
+    luid.LowPart  = vhdr->adapter_luid_low;
+    luid.HighPart = vhdr->adapter_luid_high;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Start reader threads
 // ---------------------------------------------------------------------------
 bool IPCServer::startReadThreads()
@@ -318,30 +337,30 @@ void IPCServer::videoReaderLoop()
         }
 
         if (wait == WAIT_OBJECT_0 || wait == WAIT_TIMEOUT) {
-            // Check for new frame
+            const VideoFrameInfo* frame = nullptr;
+            VideoFrameInfo info = {};
+
             auto* vhdr = reinterpret_cast<const bridge::SharedVideoHeader*>(video_view_);
+            uint32_t counter = vhdr->frame_counter.load(std::memory_order_acquire);
 
-            if (vhdr->version != bridge::PROTOCOL_VERSION) continue;
-            if (!vhdr->active) continue;
-            if (vhdr->frame_counter == last_frame_counter_) continue;
+            if (vhdr->version == bridge::PROTOCOL_VERSION && vhdr->active &&
+                counter != last_frame_counter_) {
+                last_frame_counter_ = counter;
 
-            last_frame_counter_ = vhdr->frame_counter;
+                info.generation    = vhdr->handles_generation.load(std::memory_order_acquire);
+                info.texture_count = vhdr->texture_count;
+                if (info.texture_count > bridge::VIDEO_TEXTURE_COUNT)
+                    info.texture_count = 0;
+                for (uint32_t i = 0; i < info.texture_count; i++)
+                    info.handles[i] = vhdr->texture_handles[i];
+                info.index = vhdr->latest_index.load(std::memory_order_acquire);
 
-            uint32_t idx    = vhdr->write_index.load(std::memory_order_acquire);
-            uint32_t width  = vhdr->width;
-            uint32_t height = vhdr->height;
-            uint32_t stride = vhdr->stride;
-
-            if (width == 0 || height == 0 || width > bridge::MAX_WIDTH || height > bridge::MAX_HEIGHT)
-                continue;
-
-            // Calculate frame data pointer
-            uint64_t offset = bridge::videoFrameOffset(idx, width, height);
-            const uint8_t* frame_data = reinterpret_cast<const uint8_t*>(video_view_) + offset;
-
-            if (video_handler_) {
-                video_handler_(frame_data, width, height, stride);
+                if (info.texture_count > 0 && info.index < info.texture_count)
+                    frame = &info;
             }
+
+            if (video_handler_)
+                video_handler_(frame);
         }
     }
 

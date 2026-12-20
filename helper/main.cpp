@@ -32,6 +32,9 @@ int WINAPI WinMain(HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/,
         return 1;
     }
 
+    // Stay responsive while a game saturates the CPU
+    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+
     // Initialize logging
     helper::logInit();
     HLOG_INFO("OBS Discord Share helper starting (PID %lu)", GetCurrentProcessId());

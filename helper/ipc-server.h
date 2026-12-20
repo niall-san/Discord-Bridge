@@ -23,8 +23,18 @@
 namespace helper {
 
 // Callbacks for incoming data
-using VideoFrameHandler = std::function<void(const uint8_t* data, uint32_t width,
-                                             uint32_t height, uint32_t stride)>;
+// Snapshot of the newest frame published by the plugin.
+struct VideoFrameInfo {
+    uint32_t generation;                                // changes when handles change
+    uint32_t texture_count;
+    uint32_t handles[bridge::VIDEO_TEXTURE_COUNT];      // shared texture handles
+    uint32_t index;                                     // texture holding the frame
+};
+
+// Called on the video thread on every wake-up (new frame or ~100 ms timeout).
+// frame is null when nothing new arrived. This thread is the helper's render
+// thread: all D3D work happens inside this handler.
+using VideoFrameHandler = std::function<void(const VideoFrameInfo* frame)>;
 using AudioDataHandler  = std::function<void(const float* data, uint32_t frame_count)>;
 using ControlHandler    = std::function<void(const bridge::MessageHeader& header,
                                              const void* payload)>;
@@ -57,6 +67,9 @@ public:
     // Open the shared memory regions created by the plugin.
     bool openSharedMemory();
 
+    // Read OBS's adapter LUID from the video header (after openSharedMemory).
+    bool readAdapterLuid(LUID& luid) const;
+
     // Start background threads for reading video/audio from shared memory
     // and processing control messages.
     bool startReadThreads();
@@ -66,6 +79,9 @@ public:
 
     // Check if the plugin is connected.
     bool isConnected() const;
+
+    // False once SHUTDOWN or the shutdown event was received.
+    bool isRunning() const { return running_.load(); }
 
     // ---------------------------------------------------------------------------
     // Message sending (helper → plugin)

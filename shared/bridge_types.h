@@ -20,50 +20,51 @@ namespace bridge {
 // ---------------------------------------------------------------------------
 // Video shared memory header
 // ---------------------------------------------------------------------------
-// Layout:
-//   [SharedVideoHeader]   — VIDEO_HEADER_SIZE bytes (256, padded)
-//   [Frame Buffer 0]      — width * height * 4 bytes
-//   [Frame Buffer 1]      — width * height * 4 bytes
+// Video frames never leave the GPU. The plugin renders OBS's main texture
+// into a small ring of D3D11 textures created with a keyed mutex and a legacy
+// (global) DXGI shared handle. The helper opens the same textures on the same
+// adapter and copies the latest one into its own texture.
 //
-// The plugin writes to the buffer at index (write_index ^ 1), then flips
-// write_index. The helper reads from the buffer at write_index.
-// The video_ready event is signaled after each flip.
+// Synchronization: both sides use keyed-mutex key 0 purely for mutual
+// exclusion (acquire 0 / release 0). The plugin never blocks: if a texture is
+// busy it tries the next one or drops the frame.
+//
+// Publishing a frame (plugin):
+//   1. render into textures[i] (holding its keyed mutex)
+//   2. latest_index = i, then ++frame_counter
+//   3. SetEvent(video_ready)
+//
+// If OBS rebuilds its D3D device the shared handles change; the plugin then
+// rewrites texture_handles[] and bumps handles_generation.
 // ---------------------------------------------------------------------------
+constexpr uint32_t VIDEO_TEXTURE_COUNT = 3;
+
 struct SharedVideoHeader {
     uint32_t version;             // Must == PROTOCOL_VERSION
-    uint32_t width;               // Current frame width in pixels
-    uint32_t height;              // Current frame height in pixels
-    uint32_t stride;              // Bytes per row (normally width * 4 for BGRA)
-    uint32_t format;              // Pixel format: 0 = BGRA8888
+    uint32_t width;               // Shared texture width in pixels
+    uint32_t height;              // Shared texture height in pixels
     uint32_t fps;                 // Target frames per second
+    uint32_t format;              // 0 = BGRA8 (sRGB-encoded values)
+    uint32_t texture_count;       // == VIDEO_TEXTURE_COUNT
 
-    // Double-buffer control
-    // The writer (plugin) updates write_index atomically after writing a frame.
-    // The reader (helper) reads from frame buffer[write_index].
-    alignas(4) std::atomic<uint32_t> write_index;   // 0 or 1
-    uint32_t frame_counter;       // Incremented by plugin on each new frame
+    // Adapter OBS renders on (the helper must open the textures on it)
+    uint32_t adapter_luid_low;
+    int32_t  adapter_luid_high;
 
+    // Legacy DXGI shared handles (32-bit values, valid in any process)
+    uint32_t texture_handles[VIDEO_TEXTURE_COUNT];
+
+    alignas(4) std::atomic<uint32_t> handles_generation; // bumped when handles change
+    alignas(4) std::atomic<uint32_t> latest_index;       // texture holding newest frame
+    alignas(4) std::atomic<uint32_t> frame_counter;      // bumped after each new frame
+
+    uint32_t active;              // 1 = plugin is actively producing frames
     uint64_t timestamp_ns;        // Timestamp of most recent frame (nanoseconds)
 
-    uint32_t active;              // 1 = plugin is actively writing frames
-    uint32_t reserved[25];        // Pad to VIDEO_HEADER_SIZE (256 bytes)
+    uint32_t reserved[40];        // Pad (must stay <= VIDEO_HEADER_SIZE)
 };
 static_assert(sizeof(SharedVideoHeader) <= VIDEO_HEADER_SIZE,
               "SharedVideoHeader exceeds VIDEO_HEADER_SIZE");
-
-// Helpers to compute offsets into video shared memory
-inline uint64_t videoFrameOffset(uint32_t buffer_index, uint32_t width, uint32_t height) {
-    uint64_t frame_size = static_cast<uint64_t>(width) * height * BYTES_PER_PIXEL;
-    return VIDEO_HEADER_SIZE + (static_cast<uint64_t>(buffer_index) * frame_size);
-}
-
-inline uint64_t videoFrameSize(uint32_t width, uint32_t height) {
-    return static_cast<uint64_t>(width) * height * BYTES_PER_PIXEL;
-}
-
-inline uint64_t videoShmemSize(uint32_t width, uint32_t height) {
-    return VIDEO_HEADER_SIZE + (videoFrameSize(width, height) * 2);
-}
 
 // ---------------------------------------------------------------------------
 // Audio shared memory header

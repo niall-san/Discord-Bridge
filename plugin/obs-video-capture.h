@@ -1,24 +1,26 @@
 #pragma once
 // ============================================================================
-// obs-video-capture.h — Capture video frames from OBS
+// obs-video-capture.h — Capture OBS program output on the GPU
 // ============================================================================
-// Registers a raw video callback with OBS to receive program output frames
-// in BGRA format at the configured resolution. Frames are forwarded to the
-// IPC client for sending to the helper process.
+// Renders OBS's main texture (scaled to the target resolution) into a small
+// ring of D3D11 textures that are shared with the helper process. Frames never
+// leave the GPU: no CPU scaling, no readback, no shared-memory pixel copies.
+//
+// All rendering happens in obs_add_main_rendered_callback on OBS's graphics
+// thread, right after OBS composites the program output. The work per frame
+// is one textured draw at the target resolution.
 // ============================================================================
 
 #include "bridge_protocol.h"
+#include "bridge_types.h"
+#include <atomic>
 #include <cstdint>
-#include <functional>
 
-struct video_data;
+struct gs_texture;
 
 namespace bridge {
 
-// Callback signature: called with each new video frame
-using VideoFrameCallback = std::function<void(const uint8_t* data, uint32_t width,
-                                               uint32_t height, uint32_t stride,
-                                               uint64_t timestamp_ns)>;
+class IPCClient;
 
 class OBSVideoCapture {
 public:
@@ -29,31 +31,51 @@ public:
     OBSVideoCapture(const OBSVideoCapture&) = delete;
     OBSVideoCapture& operator=(const OBSVideoCapture&) = delete;
 
-    // Start capturing video from OBS at the given resolution.
-    // mode: which OBS output to capture
-    // scene_name / source_name: for SPECIFIC_SCENE / SPECIFIC_SOURCE modes
-    // callback: called on OBS's video thread with each frame
-    bool start(VideoMode mode, uint32_t width, uint32_t height, uint32_t fps,
-               const char* scene_name, const char* source_name,
-               VideoFrameCallback callback);
+    // Create the shared textures and publish their handles (and OBS's
+    // adapter) through ipc. Call after ipc shared memory exists and before
+    // the helper is launched, so the helper can pick the right GPU.
+    bool init(IPCClient* ipc, uint32_t width, uint32_t height, uint32_t fps);
 
-    // Stop capturing and unregister OBS callback.
+    // Begin rendering frames into the shared textures.
+    // scene_name / source_name: for SPECIFIC_SCENE / SPECIFIC_SOURCE modes
+    // (not implemented yet — program output is used).
+    bool start(VideoMode mode, const char* scene_name, const char* source_name);
+
+    // Stop rendering and destroy the shared textures.
     void stop();
 
-    bool isCapturing() const { return capturing_; }
+    bool isCapturing() const { return capturing_.load(); }
+
+    uint64_t framesRendered() const { return frames_rendered_.load(std::memory_order_relaxed); }
+    uint64_t framesDropped() const  { return frames_dropped_.load(std::memory_order_relaxed); }
 
 private:
-    // OBS raw video callback — static because OBS expects a C function pointer
-    static void onRawVideo(void* param, ::video_data* frame);
+    // OBS main-rendered callback (graphics thread, graphics context entered)
+    static void onMainRendered(void* param);
+    void renderFrame();
 
-    VideoFrameCallback callback_;
-    bool capturing_ = false;
+    // Re-read shared handles (they change if OBS rebuilds its D3D device)
+    void refreshHandlesIfChanged();
+
+    void destroyTextures();
+
+    IPCClient*  ipc_ = nullptr;
+    gs_texture* textures_[VIDEO_TEXTURE_COUNT] = {};
+    uint32_t    handles_[VIDEO_TEXTURE_COUNT]  = {};
+    uint32_t    luid_low_  = 0;
+    int32_t     luid_high_ = 0;
+
     uint32_t width_  = 0;
     uint32_t height_ = 0;
+    uint32_t fps_    = 0;
 
-    // TODO: For SPECIFIC_SCENE/SOURCE modes, we'll need to set up a private
-    // render target and manually render the source. For MVP, only PROGRAM_OUTPUT
-    // is fully implemented. Other modes are accepted but fall back to program output.
+    // Render every Nth OBS frame to approximate the target FPS
+    uint32_t frame_divisor_ = 1;
+    uint64_t tick_          = 0;
+
+    std::atomic<bool>     capturing_{false};
+    std::atomic<uint64_t> frames_rendered_{0};
+    std::atomic<uint64_t> frames_dropped_{0};
 };
 
 } // namespace bridge

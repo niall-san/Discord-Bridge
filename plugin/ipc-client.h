@@ -56,9 +56,15 @@ public:
     // Video frame writing
     // ---------------------------------------------------------------------------
 
-    // Write a BGRA frame to the back buffer and flip. Signals the video event.
-    bool writeVideoFrame(const uint8_t* data, uint32_t width, uint32_t height,
-                         uint32_t stride, uint64_t timestamp_ns);
+    // Publish the shared texture handles and the adapter they live on.
+    void publishTextures(const uint32_t* handles, uint32_t count,
+                         uint32_t luid_low, int32_t luid_high, uint32_t fps);
+
+    // Mark texture_index as holding the newest frame and signal the helper.
+    void publishFrame(uint32_t texture_index, uint64_t timestamp_ns);
+
+    // Index of the texture most recently published.
+    uint32_t latestVideoIndex() const;
 
     // ---------------------------------------------------------------------------
     // Audio sample writing
@@ -93,10 +99,6 @@ private:
 
     // Shutdown event
     HANDLE shutdown_event_ = nullptr;
-
-    // Write index for double-buffered video (0 or 1)
-    uint32_t video_write_index_ = 0;
-    uint32_t frame_counter_ = 0;
 };
 
 } // namespace bridge

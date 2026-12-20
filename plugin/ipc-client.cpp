@@ -26,7 +26,7 @@ bool IPCClient::createSharedMemory(uint32_t video_width, uint32_t video_height)
     video_height_ = video_height;
 
     // ---- Video shared memory ----
-    uint64_t video_size = videoShmemSize(video_width, video_height);
+    uint64_t video_size = VIDEO_SHMEM_SIZE;
     LARGE_INTEGER li;
     li.QuadPart = static_cast<LONGLONG>(video_size);
 
@@ -47,13 +47,15 @@ bool IPCClient::createSharedMemory(uint32_t video_width, uint32_t video_height)
     // Initialize video header
     auto* vhdr = reinterpret_cast<SharedVideoHeader*>(video_view_);
     memset(vhdr, 0, VIDEO_HEADER_SIZE);
-    vhdr->version = PROTOCOL_VERSION;
-    vhdr->width   = video_width;
-    vhdr->height  = video_height;
-    vhdr->stride  = video_width * BYTES_PER_PIXEL;
-    vhdr->format  = 0; // BGRA
-    vhdr->write_index.store(0, std::memory_order_release);
-    vhdr->active  = 0;
+    vhdr->version       = PROTOCOL_VERSION;
+    vhdr->width         = video_width;
+    vhdr->height        = video_height;
+    vhdr->format        = 0; // BGRA8
+    vhdr->texture_count = 0; // filled in by publishTextures()
+    vhdr->handles_generation.store(0, std::memory_order_release);
+    vhdr->latest_index.store(0, std::memory_order_release);
+    vhdr->frame_counter.store(0, std::memory_order_release);
+    vhdr->active        = 0;
 
     // Video ready event (auto-reset)
     video_event_ = CreateEventW(nullptr, FALSE, FALSE, VIDEO_EVENT_NAME);
@@ -107,10 +109,8 @@ bool IPCClient::createSharedMemory(uint32_t video_width, uint32_t video_height)
         return false;
     }
 
-    bridge_log(LOG_INFO, "Shared memory created: video=%dx%d (%.1f MB), audio ring=%u bytes",
-               video_width, video_height,
-               static_cast<double>(video_size) / (1024.0 * 1024.0),
-               AUDIO_RING_BUFFER_SIZE);
+    bridge_log(LOG_INFO, "Shared memory created: video=%ux%u (GPU textures), audio ring=%u bytes",
+               video_width, video_height, AUDIO_RING_BUFFER_SIZE);
     return true;
 }
 
@@ -261,54 +261,47 @@ bool IPCClient::isConnected() const
 }
 
 // ---------------------------------------------------------------------------
-// Write a video frame to shared memory
+// Publish shared texture handles (render thread or under graphics lock)
 // ---------------------------------------------------------------------------
-bool IPCClient::writeVideoFrame(const uint8_t* data, uint32_t width, uint32_t height,
-                                uint32_t stride, uint64_t timestamp_ns)
+void IPCClient::publishTextures(const uint32_t* handles, uint32_t count,
+                                uint32_t luid_low, int32_t luid_high, uint32_t fps)
 {
-    if (!video_view_ || !video_event_)
-        return false;
+    if (!video_view_ || count > VIDEO_TEXTURE_COUNT)
+        return;
 
     auto* vhdr = reinterpret_cast<SharedVideoHeader*>(video_view_);
+    vhdr->adapter_luid_low  = luid_low;
+    vhdr->adapter_luid_high = luid_high;
+    vhdr->fps               = fps;
+    for (uint32_t i = 0; i < count; i++)
+        vhdr->texture_handles[i] = handles[i];
+    vhdr->texture_count = count;
+    vhdr->handles_generation.fetch_add(1, std::memory_order_acq_rel);
+}
 
-    // Validate dimensions fit our allocated buffer
-    if (width > MAX_WIDTH || height > MAX_HEIGHT)
-        return false;
+uint32_t IPCClient::latestVideoIndex() const
+{
+    if (!video_view_)
+        return 0;
+    auto* vhdr = reinterpret_cast<const SharedVideoHeader*>(video_view_);
+    return vhdr->latest_index.load(std::memory_order_acquire);
+}
 
-    // Write to the back buffer (opposite of current write_index)
-    uint32_t back = vhdr->write_index.load(std::memory_order_acquire) ^ 1;
+// ---------------------------------------------------------------------------
+// Publish a rendered frame (called on OBS's graphics thread — must be cheap)
+// ---------------------------------------------------------------------------
+void IPCClient::publishFrame(uint32_t texture_index, uint64_t timestamp_ns)
+{
+    if (!video_view_ || !video_event_)
+        return;
 
-    uint64_t frame_offset = videoFrameOffset(back, video_width_, video_height_);
-    uint8_t* dest = reinterpret_cast<uint8_t*>(video_view_) + frame_offset;
-
-    uint32_t dest_stride = width * BYTES_PER_PIXEL;
-
-    // Copy row-by-row in case source stride differs
-    if (stride == dest_stride) {
-        memcpy(dest, data, static_cast<size_t>(dest_stride) * height);
-    } else {
-        uint32_t copy_width = (stride < dest_stride) ? stride : dest_stride;
-        for (uint32_t y = 0; y < height; y++) {
-            memcpy(dest + y * dest_stride, data + y * stride, copy_width);
-        }
-    }
-
-    // Update header with new frame info
-    vhdr->width   = width;
-    vhdr->height  = height;
-    vhdr->stride  = dest_stride;
-    vhdr->fps     = 0; // TODO: track actual FPS
+    auto* vhdr = reinterpret_cast<SharedVideoHeader*>(video_view_);
     vhdr->timestamp_ns = timestamp_ns;
-    vhdr->frame_counter = ++frame_counter_;
-    vhdr->active  = 1;
+    vhdr->active       = 1;
+    vhdr->latest_index.store(texture_index, std::memory_order_release);
+    vhdr->frame_counter.fetch_add(1, std::memory_order_acq_rel);
 
-    // Flip the write index — reader will now see the new frame
-    vhdr->write_index.store(back, std::memory_order_release);
-
-    // Signal the helper that a new frame is ready
     SetEvent(video_event_);
-
-    return true;
 }
 
 // ---------------------------------------------------------------------------
