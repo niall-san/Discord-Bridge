@@ -218,10 +218,21 @@ bool AudioPlayer::init(uint32_t sample_rate, uint32_t channels, const std::wstri
     }
 
     // Internal ring buffer: hold ~500ms of audio
-    ring_capacity_ = sample_rate_ * channels_ / 2;  // 500ms in floats
-    ring_buffer_.resize(ring_capacity_, 0.0f);
-    ring_write_pos_ = 0;
-    ring_read_pos_  = 0;
+    ring_capacity_frames_ = sample_rate_ / 2;
+    ring_buffer_.assign((size_t)ring_capacity_frames_ * channels_, 0.0f);
+    ring_write_frame_ = 0;
+    ring_read_frame_  = 0;
+    ring_fill_frames_ = 0;
+
+    // OBS delivers audio in ~21 ms bursts (1024 frames) and WASAPI pulls
+    // every ~10 ms, so the buffer level naturally swings by a burst. Keep
+    // ~60 ms buffered: enough to absorb bursts and scheduling jitter under
+    // heavy load, small enough to stay in sync with the video.
+    target_frames_     = sample_rate_ * 60 / 1000;
+    band_frames_       = sample_rate_ * 10 / 1000;
+    max_excess_frames_ = sample_rate_ * 150 / 1000;
+    fill_avg_          = (double)target_frames_;
+    prefilling_        = true;
 
     HLOG_INFO("WASAPI initialized: %u Hz, %u ch, buffer=%u frames (~%.1f ms)",
               sample_rate, channels, buffer_frames_,
@@ -268,7 +279,10 @@ void AudioPlayer::stop()
         audio_client_->Stop();
 
     playing_.store(false);
-    HLOG_INFO("Audio playback stopped");
+    HLOG_INFO("Audio playback stopped (drift corrections: %llu faster, %llu slower; "
+              "underruns: %llu; skips: %llu)",
+              (unsigned long long)frames_squeezed_, (unsigned long long)frames_stretched_,
+              (unsigned long long)underruns_, (unsigned long long)skips_);
 }
 
 // ---------------------------------------------------------------------------
@@ -276,49 +290,128 @@ void AudioPlayer::stop()
 // ---------------------------------------------------------------------------
 void AudioPlayer::submitSamples(const float* data, uint32_t frame_count)
 {
-    if (!data || frame_count == 0) return;
+    if (!data || frame_count == 0 || ring_capacity_frames_ == 0) return;
 
     std::lock_guard<std::mutex> lock(ring_mutex_);
 
-    uint32_t float_count = frame_count * channels_;
-    for (uint32_t i = 0; i < float_count; i++) {
-        ring_buffer_[ring_write_pos_] = data[i];
-        ring_write_pos_ = (ring_write_pos_ + 1) % ring_capacity_;
-
-        // If we overrun the read position, advance read to avoid stale data
-        if (ring_write_pos_ == ring_read_pos_) {
-            ring_read_pos_ = (ring_read_pos_ + 1) % ring_capacity_;
-        }
+    // Keep only the newest audio if the batch is larger than the ring
+    if (frame_count > ring_capacity_frames_) {
+        data += (size_t)(frame_count - ring_capacity_frames_) * channels_;
+        frame_count = ring_capacity_frames_;
     }
+
+    // On overflow, drop the oldest whole frames (never split a frame, which
+    // would swap the channels)
+    uint32_t free_frames = ring_capacity_frames_ - ring_fill_frames_;
+    if (frame_count > free_frames) {
+        uint32_t drop = frame_count - free_frames;
+        ring_read_frame_  = (ring_read_frame_ + drop) % ring_capacity_frames_;
+        ring_fill_frames_ -= drop;
+    }
+
+    // Copy in at most two contiguous pieces
+    uint32_t first = (std::min)(frame_count, ring_capacity_frames_ - ring_write_frame_);
+    memcpy(&ring_buffer_[(size_t)ring_write_frame_ * channels_], data,
+           (size_t)first * channels_ * sizeof(float));
+    if (first < frame_count) {
+        memcpy(&ring_buffer_[0], data + (size_t)first * channels_,
+               (size_t)(frame_count - first) * channels_ * sizeof(float));
+    }
+    ring_write_frame_ = (ring_write_frame_ + frame_count) % ring_capacity_frames_;
+    ring_fill_frames_ += frame_count;
 }
 
 // ---------------------------------------------------------------------------
 // Read samples from ring buffer (called by playback thread)
 // ---------------------------------------------------------------------------
+// Fills exactly frame_count frames of dest. Returns the number of frames of
+// real audio written (0 means the whole block is silence).
 uint32_t AudioPlayer::readSamples(float* dest, uint32_t frame_count)
 {
     std::lock_guard<std::mutex> lock(ring_mutex_);
 
-    uint32_t float_count = frame_count * channels_;
-    uint32_t available = 0;
+    const size_t total_floats = (size_t)frame_count * channels_;
 
-    if (ring_write_pos_ >= ring_read_pos_)
-        available = ring_write_pos_ - ring_read_pos_;
-    else
-        available = ring_capacity_ - ring_read_pos_ + ring_write_pos_;
-
-    uint32_t to_read = (std::min)(float_count, available);
-    for (uint32_t i = 0; i < to_read; i++) {
-        dest[i] = ring_buffer_[ring_read_pos_];
-        ring_read_pos_ = (ring_read_pos_ + 1) % ring_capacity_;
+    // Startup / after an underrun: build up the target level first so
+    // playback doesn't stutter on every burst boundary.
+    if (prefilling_) {
+        if (ring_fill_frames_ < target_frames_) {
+            memset(dest, 0, total_floats * sizeof(float));
+            return 0;
+        }
+        prefilling_ = false;
+        fill_avg_ = (double)ring_fill_frames_;
     }
 
-    // Fill remainder with silence
-    if (to_read < float_count) {
-        memset(dest + to_read, 0, (float_count - to_read) * sizeof(float));
+    // Way behind (e.g. the helper was starved for a while): jump back to the
+    // target level instead of keeping the extra delay.
+    if (ring_fill_frames_ > target_frames_ + max_excess_frames_) {
+        uint32_t skip = ring_fill_frames_ - target_frames_;
+        ring_read_frame_  = (ring_read_frame_ + skip) % ring_capacity_frames_;
+        ring_fill_frames_ -= skip;
+        fill_avg_ = (double)ring_fill_frames_;
+        skips_++;
+        HLOG_INFO("Audio: buffer backlog, skipped %u frames (~%u ms)",
+                  skip, skip * 1000 / sample_rate_);
     }
 
-    return to_read / channels_;
+    // Smoothed buffer level (~200 ms time constant at a 10 ms period)
+    fill_avg_ += ((double)ring_fill_frames_ - fill_avg_) * 0.05;
+
+    // Choose how many input frames to consume for this output block
+    uint32_t consume = frame_count;
+    if (frame_count > 1) {
+        if (fill_avg_ > (double)(target_frames_ + band_frames_)) {
+            consume = frame_count + 1;   // play slightly faster
+        } else if (fill_avg_ < (double)(target_frames_ - band_frames_)) {
+            consume = frame_count - 1;   // play slightly slower
+        }
+    }
+
+    // Underrun: play what we have, pad with silence, then re-prefill
+    if (ring_fill_frames_ < consume) {
+        uint32_t have = ring_fill_frames_;
+        for (uint32_t i = 0; i < have; i++) {
+            memcpy(dest + (size_t)i * channels_, ringFrame(ring_read_frame_ + i),
+                   channels_ * sizeof(float));
+        }
+        memset(dest + (size_t)have * channels_, 0,
+               (total_floats - (size_t)have * channels_) * sizeof(float));
+        ring_read_frame_  = (ring_read_frame_ + have) % ring_capacity_frames_;
+        ring_fill_frames_ = 0;
+        prefilling_ = true;
+        underruns_++;
+        if (underruns_ <= 5 || underruns_ % 100 == 0)
+            HLOG_INFO("Audio: buffer underrun #%llu", (unsigned long long)underruns_);
+        return have;
+    }
+
+    if (consume == frame_count) {
+        for (uint32_t i = 0; i < frame_count; i++) {
+            memcpy(dest + (size_t)i * channels_, ringFrame(ring_read_frame_ + i),
+                   channels_ * sizeof(float));
+        }
+    } else {
+        // Map `consume` input frames onto `frame_count` output frames with
+        // linear interpolation; first and last frames line up exactly.
+        const double step = (double)(consume - 1) / (double)(frame_count - 1);
+        for (uint32_t i = 0; i < frame_count; i++) {
+            double   pos = i * step;
+            uint32_t i0  = (uint32_t)pos;
+            double   f   = pos - (double)i0;
+            const float* a = ringFrame(ring_read_frame_ + i0);
+            const float* b = (i0 + 1 < consume) ? ringFrame(ring_read_frame_ + i0 + 1) : a;
+            float* out = dest + (size_t)i * channels_;
+            for (uint32_t ch = 0; ch < channels_; ch++)
+                out[ch] = (float)(a[ch] + (b[ch] - a[ch]) * f);
+        }
+        if (consume > frame_count) frames_squeezed_++;
+        else frames_stretched_++;
+    }
+
+    ring_read_frame_  = (ring_read_frame_ + consume) % ring_capacity_frames_;
+    ring_fill_frames_ -= consume;
+    return frame_count;
 }
 
 // ---------------------------------------------------------------------------

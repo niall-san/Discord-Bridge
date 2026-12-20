@@ -76,12 +76,35 @@ private:
     uint32_t channels_    = 2;
     uint32_t buffer_frames_ = 0;  // WASAPI buffer size in frames
 
-    // Internal ring buffer for incoming samples
+    // Internal ring buffer for incoming samples. All positions and sizes are
+    // in frames; a frame is channels_ interleaved floats.
     std::vector<float> ring_buffer_;
-    uint32_t ring_write_pos_ = 0;
-    uint32_t ring_read_pos_  = 0;
-    uint32_t ring_capacity_  = 0;  // in floats (frames * channels)
+    uint32_t ring_write_frame_ = 0;
+    uint32_t ring_read_frame_  = 0;
+    uint32_t ring_fill_frames_ = 0;
+    uint32_t ring_capacity_frames_ = 0;
     std::mutex ring_mutex_;
+
+    // ---- Clock-drift compensation ----
+    // OBS's audio clock and the output device's clock run at slightly
+    // different rates, so the buffer would slowly fill up (growing delay)
+    // or drain (crackles). We hold the buffer near target_frames_ by
+    // consuming one frame more or less per WASAPI period, linearly
+    // interpolated so the ~0.2% speed change is inaudible.
+    uint32_t target_frames_   = 0;     // desired buffered level
+    uint32_t band_frames_     = 0;     // dead band around the target
+    uint32_t max_excess_frames_ = 0;   // beyond target + this, skip ahead
+    double   fill_avg_        = 0.0;   // smoothed buffer level (frames)
+    bool     prefilling_      = true;  // wait for target level before playing
+    uint64_t frames_stretched_ = 0;    // stats for logging
+    uint64_t frames_squeezed_  = 0;
+    uint64_t underruns_        = 0;
+    uint64_t skips_            = 0;
+
+    // Pointer to the frame at a (wrapping) ring index
+    inline const float* ringFrame(uint32_t frame_index) const {
+        return &ring_buffer_[(size_t)(frame_index % ring_capacity_frames_) * channels_];
+    }
 
     // Playback thread
     std::thread playback_thread_;

@@ -24,15 +24,77 @@ BridgeController::~BridgeController()
 }
 
 // ---------------------------------------------------------------------------
-// Start the bridge
+// Start the bridge (asynchronously)
+// ---------------------------------------------------------------------------
+bool BridgeController::startAsync(const BridgeSettings& settings, StartCallback done)
+{
+    if (running_.load() || starting_.load()) {
+        bridge_log(LOG_WARNING, "Bridge already running or starting");
+        return false;
+    }
+
+    // Reap a previous (finished) start thread
+    if (start_thread_.joinable())
+        start_thread_.join();
+
+    cancel_start_.store(false);
+    starting_.store(true);
+
+    start_thread_ = std::thread([this, settings, done = std::move(done)]() {
+        bool ok = start(settings);
+        bool cancelled = !ok && cancel_start_.load();
+        std::string error;
+        if (!ok && !cancelled) {
+            std::lock_guard<std::mutex> lock(status_mutex_);
+            error = status_.error_message.empty() ? "Failed to start" : status_.error_message;
+        }
+        starting_.store(false);
+        if (done) done(ok, error);
+    });
+    return true;
+}
+
+void BridgeController::failStart(const char* message, bool helper_launched)
+{
+    bool cancelled = cancel_start_.load();
+    if (cancelled)
+        bridge_log(LOG_INFO, "Bridge start cancelled");
+    else
+        bridge_log(LOG_ERROR, "%s", message);
+
+    audio_mixer_.stop();
+    video_capture_.stop();
+    if (helper_launched)
+        terminateHelper();
+    ipc_.disconnect();
+
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    status_ = BridgeStatus{};
+    if (!cancelled)
+        status_.error_message = message;
+}
+
+bool BridgeController::connectToHelper()
+{
+    // The helper needs a moment to create its pipe server; poll instead of
+    // sleeping a fixed time so a fast start is fast and a slow one still works.
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(PIPE_TIMEOUT_MS);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (cancel_start_.load() || !isHelperAlive())
+            return false;
+        if (ipc_.connectPipe(/*quiet=*/true))
+            return true;
+        Sleep(50);
+    }
+    // One last attempt that logs the reason
+    return ipc_.connectPipe(/*quiet=*/false);
+}
+
+// ---------------------------------------------------------------------------
+// Start the bridge (runs on the start worker thread)
 // ---------------------------------------------------------------------------
 bool BridgeController::start(const BridgeSettings& settings)
 {
-    if (running_.load()) {
-        bridge_log(LOG_WARNING, "Bridge already running");
-        return true;
-    }
-
     settings_ = settings;
     settings_.resolveResolution();
 
@@ -40,66 +102,40 @@ bool BridgeController::start(const BridgeSettings& settings)
                settings_.width, settings_.height, settings_.fps,
                static_cast<int>(settings_.video_mode));
 
+    {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        status_ = BridgeStatus{};
+    }
+
     // Step 1: Create shared memory regions
     if (!ipc_.createSharedMemory(settings_.width, settings_.height)) {
-        bridge_log(LOG_ERROR, "Failed to create shared memory");
-        {
-            std::lock_guard<std::mutex> lock(status_mutex_);
-            status_.error_message = "Failed to create shared memory";
-        }
+        failStart("Failed to create shared memory", false);
         return false;
     }
 
     // Step 1b: Create the shared GPU textures and publish their handles +
     // OBS's adapter before the helper starts (it picks its GPU from them).
     if (!video_capture_.init(&ipc_, settings_.width, settings_.height, settings_.fps)) {
-        bridge_log(LOG_ERROR, "Failed to create shared video textures");
-        ipc_.disconnect();
-        {
-            std::lock_guard<std::mutex> lock(status_mutex_);
-            status_.error_message = "Failed to create shared video textures";
-        }
+        failStart("Failed to create shared video textures", false);
         return false;
     }
 
     // Step 2: Launch helper process
-    if (!launchHelper()) {
-        bridge_log(LOG_ERROR, "Failed to launch helper process");
-        video_capture_.stop();
-        ipc_.disconnect();
-        {
-            std::lock_guard<std::mutex> lock(status_mutex_);
-            status_.error_message = "Failed to launch helper process";
-        }
+    if (cancel_start_.load() || !launchHelper()) {
+        failStart("Failed to launch helper process", false);
         return false;
     }
 
-    // Step 3: Wait briefly for helper to start its pipe server, then connect
-    // TODO: Replace fixed sleep with a retry loop
-    Sleep(500);
-
-    if (!ipc_.connectPipe()) {
-        bridge_log(LOG_ERROR, "Failed to connect to helper pipe");
-        terminateHelper();
-        video_capture_.stop();
-        ipc_.disconnect();
-        {
-            std::lock_guard<std::mutex> lock(status_mutex_);
-            status_.error_message = "Failed to connect to helper";
-        }
+    // Step 3: Connect to the helper's pipe
+    if (!connectToHelper()) {
+        failStart(isHelperAlive() ? "Failed to connect to helper"
+                                  : "Helper process exited during startup", true);
         return false;
     }
 
     // Step 4: Handshake
     if (!performHandshake()) {
-        bridge_log(LOG_ERROR, "IPC handshake failed");
-        terminateHelper();
-        video_capture_.stop();
-        ipc_.disconnect();
-        {
-            std::lock_guard<std::mutex> lock(status_mutex_);
-            status_.error_message = "IPC handshake failed";
-        }
+        failStart("IPC handshake failed", true);
         return false;
     }
 
@@ -114,15 +150,8 @@ bool BridgeController::start(const BridgeSettings& settings)
         settings_.video_mode,
         settings_.scene_name.c_str(), settings_.source_name.c_str());
 
-    if (!video_ok) {
-        bridge_log(LOG_ERROR, "Failed to start video capture");
-        terminateHelper();
-        video_capture_.stop();
-        ipc_.disconnect();
-        {
-            std::lock_guard<std::mutex> lock(status_mutex_);
-            status_.error_message = "Failed to start video capture";
-        }
+    if (!video_ok || cancel_start_.load()) {
+        failStart("Failed to start video capture", true);
         return false;
     }
 
@@ -136,6 +165,11 @@ bool BridgeController::start(const BridgeSettings& settings)
 
     if (!audio_ok) {
         bridge_log(LOG_WARNING, "Failed to start audio capture (continuing without audio)");
+    }
+
+    if (cancel_start_.load()) {
+        failStart("Bridge start cancelled", true);
+        return false;
     }
 
     // Step 8: Start heartbeat thread
@@ -166,6 +200,14 @@ bool BridgeController::start(const BridgeSettings& settings)
 // ---------------------------------------------------------------------------
 void BridgeController::stop()
 {
+    // Cancel and wait out a start in progress. The start thread checks the
+    // flag between steps and while waiting for the helper, so this is quick.
+    if (start_thread_.joinable()) {
+        cancel_start_.store(true);
+        start_thread_.join();
+        cancel_start_.store(false);
+    }
+
     if (!running_.load())
         return;
 
@@ -331,6 +373,8 @@ bool BridgeController::performHandshake()
     // Wait for HELLO_ACK (with timeout)
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(PIPE_TIMEOUT_MS);
     while (std::chrono::steady_clock::now() < deadline) {
+        if (cancel_start_.load() || !isHelperAlive())
+            return false;
         MessageHeader reply;
         HelloAckPayload ack;
         if (ipc_.receiveMessage(reply, &ack, sizeof(ack))) {

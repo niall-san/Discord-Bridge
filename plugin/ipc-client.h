@@ -38,7 +38,7 @@ public:
     bool createSharedMemory(uint32_t video_width, uint32_t video_height);
 
     // Connect to the helper's named pipe. Returns false if helper is not running.
-    bool connectPipe();
+    bool connectPipe(bool quiet = false);
 
     // Send a control message over the pipe.
     bool sendMessage(const MessageHeader& header, const void* payload = nullptr);

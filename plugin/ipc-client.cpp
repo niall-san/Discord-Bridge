@@ -117,7 +117,7 @@ bool IPCClient::createSharedMemory(uint32_t video_width, uint32_t video_height)
 // ---------------------------------------------------------------------------
 // Named pipe connection
 // ---------------------------------------------------------------------------
-bool IPCClient::connectPipe()
+bool IPCClient::connectPipe(bool quiet)
 {
     // The helper creates the pipe server; we connect as client.
     pipe_ = CreateFileW(
@@ -142,7 +142,10 @@ bool IPCClient::connectPipe()
                 return false;
             }
         } else {
-            bridge_log(LOG_ERROR, "Failed to connect pipe: %lu", err);
+            // ERROR_FILE_NOT_FOUND just means the helper hasn't created the
+            // pipe yet; the caller retries.
+            if (!quiet)
+                bridge_log(LOG_ERROR, "Failed to connect pipe: %lu", err);
             return false;
         }
     }

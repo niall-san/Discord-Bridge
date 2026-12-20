@@ -12,6 +12,7 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QMessageBox>
+#include <QMetaObject>
 
 #include <mmdeviceapi.h>
 #include <functiondiscoverykeys_devpkey.h>
@@ -197,15 +198,40 @@ void BridgeDock::onStartClicked()
     BridgeSettings settings = gatherSettingsFromUI();
     saveSettings(settings);
 
-    if (!controller_.start(settings)) {
-        BridgeStatus status = controller_.getStatus();
-        lbl_error_->setText(QString::fromStdString("Error: " + status.error_message));
-        lbl_error_->setVisible(true);
+    // Start runs on a worker thread so OBS stays responsive while the helper
+    // launches. Stop stays enabled so a slow start can be cancelled.
+    bool accepted = controller_.startAsync(settings,
+        [this](bool ok, const std::string& error) {
+            // Worker thread -> UI thread. Dropped automatically if the dock
+            // has been destroyed by the time it would run.
+            QMetaObject::invokeMethod(this, [this, ok, error]() {
+                onStartFinished(ok, error);
+            }, Qt::QueuedConnection);
+        });
+    if (!accepted)
+        return;
+
+    setButtonStates(true);
+    lbl_status_->setText("Bridge: <b>Starting...</b>");
+    lbl_error_->setVisible(false);
+}
+
+void BridgeDock::onStartFinished(bool ok, const std::string& error)
+{
+    // Trust the controller's state over `ok`: Stop may have been clicked
+    // after the start completed but before this queued call ran.
+    if (controller_.isRunning()) {
+        setButtonStates(true);
+        updateStatusDisplay(controller_.getStatus());
         return;
     }
 
-    setButtonStates(true);
-    lbl_error_->setVisible(false);
+    setButtonStates(false);
+    updateStatusDisplay(BridgeStatus{});
+    if (!ok && !error.empty()) {
+        lbl_error_->setText(QString::fromStdString("Error: " + error));
+        lbl_error_->setVisible(true);
+    }
 }
 
 // ---------------------------------------------------------------------------

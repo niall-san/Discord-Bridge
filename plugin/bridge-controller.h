@@ -49,15 +49,23 @@ public:
     BridgeController(const BridgeController&) = delete;
     BridgeController& operator=(const BridgeController&) = delete;
 
-    // Start the bridge with the given settings.
-    // Returns false if startup fails (e.g., helper won't launch).
-    bool start(const BridgeSettings& settings);
+    // Callback for startAsync(). ok=false with an empty error means the
+    // start was cancelled by stop(). Called on the start worker thread.
+    using StartCallback = std::function<void(bool ok, const std::string& error)>;
 
-    // Stop the bridge cleanly.
+    // Start the bridge on a worker thread so OBS's UI never blocks while the
+    // helper launches and handshakes. Returns false if already starting or
+    // running (the callback is then not called).
+    bool startAsync(const BridgeSettings& settings, StartCallback done);
+
+    // Stop the bridge cleanly. Also cancels a start in progress.
     void stop();
 
     // Is the bridge currently running?
     bool isRunning() const { return running_.load(); }
+
+    // Is a startAsync() still in progress?
+    bool isStarting() const { return starting_.load(); }
 
     // Get current status snapshot.
     BridgeStatus getStatus() const;
@@ -66,6 +74,15 @@ public:
     void setStatusCallback(StatusCallback callback);
 
 private:
+    // Synchronous start (runs on the start worker thread).
+    bool start(const BridgeSettings& settings);
+
+    // Undo a partially completed start and record the error.
+    void failStart(const char* message, bool helper_launched);
+
+    // Connect to the helper's pipe, retrying until it is up or we give up.
+    bool connectToHelper();
+
     // Launch the helper exe as a child process.
     bool launchHelper();
 
@@ -96,6 +113,9 @@ private:
 
     // ---- State ----
     std::atomic<bool> running_{false};
+    std::atomic<bool> starting_{false};
+    std::atomic<bool> cancel_start_{false};
+    std::thread       start_thread_;
     BridgeStatus      status_;
     mutable std::mutex status_mutex_;
 

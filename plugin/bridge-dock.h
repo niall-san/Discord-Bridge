@@ -16,6 +16,7 @@
 #include <QLabel>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <string>
 
 namespace bridge {
 
@@ -46,6 +47,7 @@ private:
     BridgeSettings gatherSettingsFromUI();
     void updateStatusDisplay(const BridgeStatus& status);
     void setButtonStates(bool running);
+    void onStartFinished(bool ok, const std::string& error);
     void populateSceneList();
     void populateSourceList();
     void populateAudioDeviceList();
