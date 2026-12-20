@@ -4,6 +4,18 @@ Send your OBS video and audio output to Discord screen sharing without extra pre
 
 Discord Bridge is a Windows-only OBS plugin that captures your OBS program output and renders it into a lightweight helper window. You then screen-share that window in Discord via **Go Live** or **Screen Share** — Discord picks up both the video and audio automatically.
 
+> **Unofficial project.** Discord Bridge is not affiliated with, endorsed by, or sponsored by Discord Inc. or the OBS Project. "Discord" and "OBS Studio" are trademarks of their respective owners.
+
+## Why?
+
+Sharing an HDR game or an HDR desktop directly in Discord often looks washed out and far too bright to viewers, because Discord doesn't tone-map HDR content down to SDR properly. OBS does: with OBS set to an SDR colour space, its capture sources convert HDR to SDR, and you can tune the result with OBS's **SDR White Level** setting.
+
+The usual workaround is to share an OBS preview or projector window in Discord instead, but that carries no sound: Discord captures audio from the window's app, and OBS doesn't play your stream's audio through its preview. Viewers get the picture but no game audio.
+
+Discord Bridge solves both problems. It shows OBS's correctly converted output in its own window and plays OBS's audio mix from that same window, so a single window share in Discord carries the right picture and the right sound. You also get everything else OBS offers (scenes, overlays, filters, audio mixing) in your Discord stream.
+
+To get the conversion, leave OBS on an SDR colour space (Settings → Advanced → Video → Color Space: **sRGB** or **Rec. 709**) and adjust **SDR White Level** if the picture is too bright or too dark.
+
 ## How It Works
 
 1. **OBS Plugin** (`discord-bridge.dll`) — Loads inside OBS as a dock panel. After OBS composites each frame, it draws the program output (scaled on the GPU) into a ring of shared Direct3D 11 textures, and writes audio from the main mix to shared memory.
@@ -14,22 +26,34 @@ OBS must use its Direct3D 11 renderer (the Windows default). The plugin and help
 
 ## Features
 
-- Captures OBS program output at a configurable resolution (720p → 1440p)
-- Resolution presets optimized for Discord (including 1440p for Nitro)
-- Configurable frame rate (30 or 60 fps)
-- Audio capture from the main OBS mix
-- Dock panel UI with start/stop, status indicators, and frame counters
-- DirectX 11 rendering in the helper window
-- WASAPI audio playback (Discord captures per-app audio when screen sharing)
+- Sends the OBS program output to Discord at 720p, 1080p or 1440p, at 30 or 60 fps
+- Video stays on the GPU end to end, so it adds very little load while you game
+- Audio from the main OBS mix, kept in sync with automatic clock-drift correction
+- Dock panel in OBS with start/stop, status and frame counters
+- Optional separate audio output device so you don't hear your stream twice
 
-## Prerequisites
+**Current limitations:** only the program output is captured (the Preview, Specific Scene and Specific Source modes fall back to it), and audio always comes from the main mix.
+
+## Requirements
 
 - **Windows 10/11** (x64)
-- **OBS Studio 32.x** installed
-- **Visual Studio 2022 or later** with the C++ desktop workload
-- **Internet connection** on first build (downloads OBS headers and Qt6 via vcpkg)
+- **OBS Studio 32.x**, using its **Direct3D 11** renderer (the Windows default: Settings → Advanced → Video → Renderer)
+- **Discord desktop app** (screen sharing a window with audio doesn't work from the browser version)
 
-## Building
+## Installing
+
+### From a release (recommended)
+
+1. Close OBS.
+2. Download `discord-bridge.dll` and `obs-discord-share.exe` from the [latest release](../../releases/latest).
+3. Copy **both** files into your OBS plugins folder, usually `C:\Program Files\obs-studio\obs-plugins\64bit\` (this needs administrator rights).
+4. Start OBS. The **Discord Bridge** dock should appear; if not, enable it under **Docks → Discord Bridge**.
+
+When updating, always replace both files together: the plugin and helper must come from the same version.
+
+### Building from source
+
+You'll need **Visual Studio 2022 or later** with the *Desktop development with C++* workload, and an internet connection on the first build (it downloads OBS headers and Qt6 via vcpkg).
 
 ```powershell
 # Make sure cmake is on your PATH (VS ships one in CommonExtensions\Microsoft\CMake\CMake\bin)
@@ -43,28 +67,50 @@ CMake will automatically:
 - Download OBS 32.0.4 source headers
 - Generate import libraries from your installed OBS DLLs
 
-## Installing
-
-Copy the two built files into your OBS plugins directory:
+Then copy the two built files into your OBS plugins folder from an administrator PowerShell, and restart OBS:
 
 ```powershell
 copy build\plugin\RelWithDebInfo\discord-bridge.dll  "C:\Program Files\obs-studio\obs-plugins\64bit\"
 copy build\helper\RelWithDebInfo\obs-discord-share.exe "C:\Program Files\obs-studio\obs-plugins\64bit\"
 ```
 
-Restart OBS. The **Discord Bridge** dock should appear (View → Docks → Discord Bridge).
+## Using it with Discord
 
-## Usage
+### 1. Set up the dock in OBS
 
-1. Open OBS and find the **Discord Bridge** dock panel.
-2. Choose your resolution preset and frame rate.
-3. **Set the Audio Output Device** — To avoid hearing double audio (once from your speakers and once from Discord), select an unused audio output device from the **Audio Output Device** dropdown. A virtual device like **"Steam Streaming Speakers"** works well for this — the helper will play audio to that device instead of your default speakers, and Discord will still capture it via per-app audio. If you leave it set to "Default", audio goes to your normal speakers.
-4. Click **Start** — the helper window ("OBS Discord Share") will open.
-5. In Discord, start a **Screen Share** or **Go Live** and select the "OBS Discord Share" window.
-6. Your OBS output is now streaming to Discord.
-7. Click **Stop** in the dock to end.
+1. Open the **Discord Bridge** dock.
+2. Pick a **resolution preset**. Choose one your Discord plan can actually stream (see below); sending more than Discord will show just wastes GPU time.
+3. Pick an **Audio Output Device** (recommended, see [Avoiding double audio](#avoiding-double-audio)).
+4. Click **Start Bridge**. A window called **OBS Discord Share** opens, showing your OBS output.
 
-> **Tip:** Steam Streaming Speakers is available if you have Steam installed. Any virtual audio output device will work — the key is to pick one that isn't routed to your actual speakers so you don't hear the audio twice.
+### 2. Share the window in Discord
+
+1. Join a voice channel (or start a call) in the Discord desktop app.
+2. Click **Share Your Screen** (or **Go Live** in a server).
+3. Switch to the **Applications** / **Windows** tab and choose **OBS Discord Share**. Don't pick a whole screen: window sharing is what lets Discord capture the helper's audio.
+4. Set the stream quality to match the preset you chose in OBS, then click **Go Live**.
+
+Your viewers now see and hear your OBS output. Click **Stop Bridge** in the dock when you're done; the helper window closes on its own.
+
+### Stream quality and Nitro
+
+Discord caps resolution and frame rate by plan. Without Nitro, streams are limited (typically 720p at 30 fps); higher settings such as 1080p60 and 1440p need Nitro. Check Discord's current limits and set the dock's preset to match.
+
+### Avoiding double audio
+
+The helper plays your OBS audio so Discord can capture it. If it plays to your normal speakers or headset, you hear everything twice. Instead, select an output device in the dock that isn't routed to your ears, such as **Steam Streaming Speakers** (installed with Steam) or any virtual audio cable. Discord still captures the audio, because it records per application rather than per device.
+
+## Troubleshooting
+
+| Problem | What to try |
+|---|---|
+| Viewers see a black screen | Don't minimise the **OBS Discord Share** window; Discord can't capture minimised windows. Put it behind other windows or on another monitor instead. |
+| Start fails with "Failed to create shared video textures" | OBS must use the Direct3D 11 renderer (Settings → Advanced → Video). |
+| Start fails with "IPC handshake failed" | The `.dll` and `.exe` are from different versions. Reinstall both from the same release. |
+| No audio for viewers | Share the **window**, not the whole screen, and make sure audio sharing is enabled in Discord's share dialog. Check the dock's audio status shows **Active**. |
+| OBS lags or skips frames while a demanding game runs | Run OBS as administrator, which lets it raise its GPU priority, and lower the dock's preset. The dock's **dropped** counter shows frames the bridge skipped because the helper was busy. |
+| Shared HDR games still look too bright or dull | Make sure OBS's colour space is SDR (sRGB or Rec. 709) and adjust **SDR White Level** in Settings → Advanced → Video. |
+| The dock isn't there | Check both files are in `obs-plugins\64bit\` and that you're on OBS 32.x, then look under **Docks** in the menu bar. |
 
 ## Project Structure
 
@@ -83,21 +129,25 @@ Restart OBS. The **Discord Bridge** dock should appear (View → Docks → Disco
 │   ├── plugin-main.cpp     OBS module entry points
 │   ├── bridge-dock.*       Qt6 dock widget UI
 │   ├── bridge-controller.* Orchestrates capture → IPC → helper lifecycle
-│   ├── obs-video-capture.* Raw video callback from OBS
+│   ├── obs-video-capture.* Renders program output into shared GPU textures
 │   ├── obs-audio-mixer.*   Raw audio callback from OBS
-│   ├── ipc-client.*        Shared memory + pipe writer
+│   ├── ipc-client.*        Shared memory + named pipe (plugin side)
 │   ├── settings.*          Persistent settings (JSON)
 │   └── log.*               OBS blog() wrapper
 └── helper/                 Helper process (obs-discord-share.exe)
     ├── main.cpp            WinMain entry point
     ├── app.*               Application orchestrator
     ├── window.*            Win32 window creation
-    ├── renderer.*          DirectX 11 rendering
-    ├── audio-player.*      WASAPI audio playback
-    ├── ipc-server.*        Shared memory + pipe reader
+    ├── renderer.*          Opens the shared textures and presents them (D3D11)
+    ├── audio-player.*      WASAPI playback with clock-drift correction
+    ├── ipc-server.*        Shared memory + named pipe (helper side)
     └── log.*               Debug logging
 ```
 
 ## License
 
-This project is provided as-is for personal use.
+[MIT](LICENSE)
+
+## AI disclosure
+
+This project was written largely with AI coding assistants (OpenAI Codex and Anthropic Claude), with direction, review and testing by a human. It is a hobby project, provided as-is with no warranty: read the code before relying on it, and please open an issue if you find a bug.
